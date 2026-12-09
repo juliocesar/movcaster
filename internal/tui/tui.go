@@ -32,6 +32,7 @@ const (
 	OutcomeQuit  Outcome = iota // user quit (q/ctrl+c)
 	OutcomeEnded                // media played to its end
 	OutcomeNext                 // user asked for the next episode (n)
+	OutcomePrev                 // user asked for the previous episode (p)
 )
 
 // Controller is the playback behavior the TUI drives. *core.Cast implements it
@@ -141,6 +142,9 @@ type model struct {
 	seeking     bool
 	pendingSeek time.Duration
 	seekGen     int
+	scrub       scrub // hold-to-accelerate state for the seek keys (see scrub.go)
+
+	hasPrev bool // the caller has a previous item, so p is live
 
 	// Live track picker (subtitles or audio, per menuKind). menuOpen shows the
 	// overlay; switching gates polling during the restart (like seeking) so
@@ -172,6 +176,7 @@ type Options struct {
 	SubInfo   string // e.g. "soft: file.srt" or "burn-in" (shown in header)
 	AudioInfo string // live audio track label, "" for single-track files (shown in header)
 	HasVolume bool
+	HasPrev   bool // a previous episode/playlist entry exists (enables p)
 }
 
 // Run launches the TUI loop. It blocks until the media ends or the user quits,
@@ -184,6 +189,7 @@ func Run(ctrl Controller, opts Options) (Outcome, error) {
 		subInfo:   opts.SubInfo,
 		audioInfo: opts.AudioInfo,
 		hasVol:    opts.HasVolume,
+		hasPrev:   opts.HasPrev,
 		width:     60,
 		height:    24,
 		prog:      progress.New(progress.WithDefaultGradient(), progress.WithWidth(50)),
@@ -365,6 +371,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.subInfo = msg.opts.SubInfo
 		m.audioInfo = msg.opts.AudioInfo
 		m.hasVol = msg.opts.HasVolume
+		m.hasPrev = msg.opts.HasPrev
 		m.connecting = false
 		if m.quitting {
 			// The user quit as the cast came up; adopt the controller only so
@@ -525,21 +532,30 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		stop := actionCmd(m.ctrl.Stop)
 		return m, tea.Sequence(stop, tea.Quit)
 
-	case " ", "p":
+	case "p":
+		if !m.hasPrev {
+			return m, nil // nothing before this one: don't stop playback for nothing
+		}
+		m.quitting = true
+		m.outcome = OutcomePrev
+		stop := actionCmd(m.ctrl.Stop)
+		return m, tea.Sequence(stop, tea.Quit)
+
+	case " ":
 		if m.state == engine.StatePlaying {
 			return m, actionCmd(m.ctrl.Pause)
 		}
 		return m, actionCmd(m.ctrl.Play)
 
 	case "right", "l":
-		target := m.pos + seekStep
+		target := m.pos + m.scrub.step(1, time.Now())
 		if m.dur > 0 && target > m.dur {
 			target = m.dur
 		}
 		return m, m.armSeek(target)
 
 	case "left", "h":
-		target := m.pos - seekStep
+		target := m.pos - m.scrub.step(-1, time.Now())
 		if target < 0 {
 			target = 0
 		}
@@ -760,7 +776,12 @@ func (m model) View() string {
 	if m.audioInfo != "" {
 		audioHint = "   a audio"
 	}
-	hints := dimStyle.Render("space play/pause   ←/→ seek 10s   ↑/↓ volume   m mute   s subtitles" + audioHint + "   n next   q quit")
+	prevHint := ""
+	if m.hasPrev {
+		prevHint = "   p previous"
+	}
+	hints := dimStyle.Render("space play/pause   ←/→ seek (hold to speed up)   ↑/↓ volume   m mute   s subtitles" +
+		audioHint + prevHint + "   n next   q quit")
 
 	out := fmt.Sprintf("\n %s\n %s\n\n %s\n %s\n", header, sub, bar, status)
 	if m.menuOpen {

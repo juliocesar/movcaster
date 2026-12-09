@@ -163,8 +163,12 @@ prints a `-> profile:` line. `--probe-device [-t]` runs `core.ProbeDevice` and
 prints the JSON report + override (which core has already saved). `-resume` / `-resume-last <pattern>` resume
 the newest (or best fuzzy-matched) played video, or the next episode after it
 when it was deleted (`availableOrNext` → `nextep.Find`, which only parses the
-name and lists the dir); older history entries are never used. Everything else
-as before (playlists, next-episode, event reporting).
+name and lists the dir); older history entries are never used. `runCast` walks
+a `sequence` (`sequence.go`: `Current/Peek/Move`, implemented by `episodes` over
+`nextep.Find`/`FindPrev` and by `playlistSeq` by index), stepping +1 on
+`OutcomeNext`/auto-advance and -1 on `OutcomePrev`; it peeks -1 before each cast
+so the TUI only offers `p` when there is a previous item. Everything else as
+before (event reporting).
 
 ### `internal/core` — UI-agnostic orchestration (the reusable API)
 - `App` + `New(Options)` — injectable deps: `DeviceFinder` (Discover/Resolve
@@ -313,6 +317,12 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
 - Track picker: one overlay shared by subtitles (`s`) and audio (`a`, via the
   optional `AudioController`; opens only with 2+ tracks), keyed by `menuKind`.
   `switchDoneMsg` ends either switch and refreshes both header labels.
+- `n`/`p` stop and end with `OutcomeNext`/`OutcomePrev`; `p` is a no-op (and
+  unhinted) unless `Options.HasPrev`. Play/pause is `space` only.
+- Scrub momentum (`scrub.go`): no key-up events in a terminal, so a hold is
+  inferred from same-direction presses ≤ `scrubGap` apart. `seekStepFor` keeps
+  the plain 10s through `scrubGrace`, then grows linearly to `seekStepMax`.
+  It only moves `pendingSeek`, so the seek debounce still issues one seek.
 - Everything else (connecting screen, seek debounce, polling gates while
   seeking/switching) as before.
 
@@ -330,7 +340,8 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
 
 ### `internal/resume`, `internal/nextep`, `internal/playlist`
 Unchanged: playback-position persistence + fuzzy `--resume-last` ranking;
-same-show next-episode detection; plain-text playlist parsing.
+same-show next/previous-episode detection (`Find`/`FindPrev`); plain-text
+playlist parsing.
 
 ---
 

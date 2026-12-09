@@ -116,3 +116,71 @@ func TestFind(t *testing.T) {
 		})
 	}
 }
+
+func TestFindPrev(t *testing.T) {
+	cases := []struct {
+		name    string
+		files   []string
+		current string
+		want    string // basename, "" => expect ok=false
+	}{
+		{
+			name:    "previous episode same season",
+			files:   []string{"Hannibal S01E01.mkv", "Hannibal S01E02.mkv", "Hannibal S01E03.mkv"},
+			current: "Hannibal S01E03.mkv",
+			want:    "Hannibal S01E02.mkv",
+		},
+		{
+			name:    "season rollback to the last episode of the previous season",
+			files:   []string{"Show S01E09.mkv", "Show S01E10.mkv", "Show S02E01.mkv"},
+			current: "Show S02E01.mkv",
+			want:    "Show S01E10.mkv",
+		},
+		{
+			name:    "gap skips back to previous available episode",
+			files:   []string{"Show S01E01.mkv", "Show S01E04.mkv"},
+			current: "Show S01E04.mkv",
+			want:    "Show S01E01.mkv",
+		},
+		{
+			name:    "different show is not picked (guard)",
+			files:   []string{"Dexter S01E01.mkv", "Hannibal S01E02.mkv"},
+			current: "Hannibal S01E02.mkv",
+			want:    "",
+		},
+		{
+			name:    "first episode has no predecessor",
+			files:   []string{"Show S01E01.mkv", "Show S01E02.mkv"},
+			current: "Show S01E01.mkv",
+			want:    "",
+		},
+		{
+			name:    "standalone movie has no episode",
+			files:   []string{"Inception 2010 1080p BluRay.mkv", "Interstellar 2014 1080p.mkv"},
+			current: "Interstellar 2014 1080p.mkv",
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := makeDir(t, tc.files...)
+			got, ok, err := FindPrev(filepath.Join(dir, tc.current))
+			if err != nil {
+				t.Fatalf("FindPrev error: %v", err)
+			}
+			if tc.want == "" {
+				if ok {
+					t.Fatalf("want ok=false, got prev=%q", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("want prev=%q, got ok=false", tc.want)
+			}
+			if base := filepath.Base(got); base != tc.want {
+				t.Fatalf("prev = %q, want %q", base, tc.want)
+			}
+		})
+	}
+}

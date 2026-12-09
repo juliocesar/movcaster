@@ -129,7 +129,11 @@ the TV plays 5.1.
 
 Once it's playing you get a little control panel:
 
-`space` play/pause · `←/→` seek 10s · `↑/↓` volume · `m` mute · `s` subtitles · `a` audio · `n` next episode · `q` quit
+`space` play/pause · `←/→` seek 10s (hold to speed up) · `↑/↓` volume · `m` mute · `s` subtitles · `a` audio · `n` next episode · `p` previous episode · `q` quit
+
+Holding `←/→` scrubs: the first second moves 10s per repeat, then each step
+grows the longer you hold, up to 2 minutes per repeat. Let go and the next press
+is back to 10s.
 
 Press `s` to open a subtitle picker: it lists every embedded track, any sidecar
 file, and **Off**. Pick one and movcaster re-points the TV at a freshly built
@@ -213,7 +217,7 @@ next episode of the same show and casts it — so a season just keeps playing.
 It reads the season/episode out of the filenames (`Hannibal S01E01.mkv` →
 `Hannibal S01E02.mkv`, tolerating different spacing and casing) and only advances
 within the same show, so it never wanders off into an unrelated movie sitting in
-the same folder. Press `n` to jump to the next episode early, or pass `--no-next`
+the same folder. Press `n` to jump to the next episode early (`p` goes back one), or pass `--no-next`
 to switch the whole thing off. A standalone movie with no episode number simply
 plays and stops.
 
@@ -233,7 +237,7 @@ movcaster --playlist tonight.txt
 shorts/interlude.mp4          # relative paths resolve from where you run movcaster
 ```
 
-It plays them top to bottom; `n` skips to the next entry, `q` stops. Absolute
+It plays them top to bottom; `n` skips to the next entry, `p` goes back one, `q` stops. Absolute
 paths are used as-is, relative paths resolve against the current directory, and a
 line pointing at a file that isn't there is skipped with a warning rather than
 derailing the rest of the list. (Directory auto-advance is off in playlist mode —

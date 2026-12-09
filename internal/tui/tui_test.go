@@ -283,6 +283,44 @@ func TestNextKey(t *testing.T) {
 	}
 }
 
+func TestPrevKey(t *testing.T) {
+	m := model{ctrl: &fakeCtrl{}, prog: newTestProgress(), hasPrev: true}
+	mi, cmd := m.Update(keyRune('p'))
+	m = mi.(model)
+	if cmd == nil {
+		t.Fatal("p key returned no command")
+	}
+	if m.outcome != OutcomePrev || !m.quitting {
+		t.Fatalf("outcome=%v quitting=%v, want Prev/true", m.outcome, m.quitting)
+	}
+}
+
+func TestPrevKeyWithoutPrevious(t *testing.T) {
+	// Nothing before this item: p must not stop playback, nor toggle pause.
+	m := model{ctrl: &fakeCtrl{}, prog: newTestProgress(), state: engine.StatePlaying}
+	mi, cmd := m.Update(keyRune('p'))
+	m = mi.(model)
+	if cmd != nil || m.quitting {
+		t.Fatalf("p with no previous: cmd=%v quitting=%v, want nil/false", cmd != nil, m.quitting)
+	}
+	if strings.Contains(m.View(), "p previous") {
+		t.Fatal("hint offers p with no previous item")
+	}
+}
+
+func TestHeldSeekAccelerates(t *testing.T) {
+	// Presses spaced like a held key's auto-repeat, past the grace period,
+	// move further than the plain step.
+	m := model{ctrl: &fakeCtrl{}, pos: 0, dur: 2 * time.Hour, prog: newTestProgress()}
+	start := time.Now().Add(-2 * scrubGrace)
+	m.scrub = scrub{dir: 1, start: start, last: time.Now()}
+	mi, _ := m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = mi.(model)
+	if m.pos <= seekStep {
+		t.Fatalf("held seek moved %v, want more than %v", m.pos, seekStep)
+	}
+}
+
 func TestViewRendersState(t *testing.T) {
 	m := model{
 		title:   "Movie.mkv",

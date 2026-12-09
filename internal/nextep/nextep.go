@@ -1,9 +1,10 @@
-// Package nextep finds the next episode to play after a given video file.
+// Package nextep finds the next (or previous) episode to play after a given
+// video file.
 //
 // It parses season/episode numbers out of filenames (via go-parse-torrent-name)
-// and, within the same directory, picks the file that is the next episode of the
-// same show: the smallest (season, episode) strictly greater than the current
-// one. A normalized-title guard keeps it from jumping to an unrelated movie, so
+// and, within the same directory, picks the file that is the adjacent episode of
+// the same show: the smallest (season, episode) strictly greater than the
+// current one for Find, the largest strictly smaller one for FindPrev. A normalized-title guard keeps it from jumping to an unrelated movie, so
 // auto-advance is safe to leave on by default.
 package nextep
 
@@ -43,6 +44,18 @@ func (k epKey) less(o epKey) bool {
 // no same-show file with a higher (season, episode) exists. Errors are reserved
 // for failing to read the directory.
 func Find(currentPath string) (next string, ok bool, err error) {
+	return neighbor(currentPath, true)
+}
+
+// FindPrev is Find in reverse: the closest same-show episode before
+// currentPath, with the same ok/err semantics.
+func FindPrev(currentPath string) (prev string, ok bool, err error) {
+	return neighbor(currentPath, false)
+}
+
+// neighbor returns the same-show episode adjacent to currentPath: the closest
+// later one when later is true, else the closest earlier one.
+func neighbor(currentPath string, later bool) (string, bool, error) {
 	abs, err := filepath.Abs(currentPath)
 	if err != nil {
 		return "", false, err
@@ -57,6 +70,15 @@ func Find(currentPath string) (next string, ok bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", false, err
+	}
+
+	// closer reports whether a is nearer to the current episode than b, on the
+	// side being searched.
+	closer := func(a, b epKey) bool {
+		if later {
+			return a.less(b)
+		}
+		return b.less(a)
 	}
 
 	var (
@@ -76,10 +98,10 @@ func Find(currentPath string) (next string, ok bool, err error) {
 		if !ok || title != curTitle { // guard: same show only
 			continue
 		}
-		if !curKey.less(key) { // must be a later episode
+		if !closer(curKey, key) { // must be on the searched side of the current one
 			continue
 		}
-		if !found || key.less(bestKey) {
+		if !found || closer(key, bestKey) {
 			bestPath, bestKey, found = cand, key, true
 		}
 	}

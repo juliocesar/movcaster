@@ -129,7 +129,7 @@ func main() {
 		req := base
 		req.File = path
 		fmt.Println("Resuming:", filepath.Base(path))
-		fail(runCast(app, req, nextEpisode, !*noNext))
+		fail(runCast(app, newEpisodes(req), !*noNext))
 		return
 	}
 
@@ -146,7 +146,7 @@ func main() {
 		req := base
 		req.File = path
 		fmt.Println("Resuming:", filepath.Base(path))
-		fail(runCast(app, req, nextEpisode, !*noNext))
+		fail(runCast(app, newEpisodes(req), !*noNext))
 		return
 	}
 
@@ -162,7 +162,7 @@ func main() {
 		return
 	}
 	// Default mode: advance to the next episode in the same directory.
-	fail(runCast(app, req, nextEpisode, !*noNext))
+	fail(runCast(app, newEpisodes(req), !*noNext))
 }
 
 // report renders a core.Event to the terminal: Info to stdout, Warn to stderr
@@ -201,7 +201,8 @@ Usage:
 
 Playlists: a plain text file with one video path per line (blank lines and #
 comments ignored). Absolute paths are used as-is; relative paths resolve against
-the current directory. The list plays in order; n skips to the next entry.
+the current directory. The list plays in order; n skips to the next entry and
+p goes back to the previous one.
 
 Subtitles: a sidecar .srt/.vtt is auto-detected and sent as soft subs; embedded
 text tracks are extracted to soft; bitmap tracks (PGS/VobSub/dvd_subtitle) are
@@ -220,10 +221,11 @@ matches PATTERN (e.g. --resume-last hannibal), not just the very last one.
 
 Next episode: when a file ends, the next episode in the same directory (same
 show, next season/episode) is detected and cast automatically. Press n to skip
-to it manually, or pass --no-next to disable the automatic advance.
+to it manually (p goes back to the previous one), or pass --no-next to disable
+the automatic advance.
 
-Controls (TUI): space play/pause, left/right seek, up/down volume, m mute,
-s subtitles, a audio track, n next episode, q quit.
+Controls (TUI): space play/pause, left/right seek (hold to speed up), up/down
+volume, m mute, s subtitles, a audio track, n next / p previous episode, q quit.
 `)
 }
 
@@ -319,34 +321,19 @@ func runProbeDevice(app *core.App, target, engine string) error {
 	return nil
 }
 
-// nextProvider yields the request to cast after the current one. ok is false when
-// the sequence is exhausted. It backs both playback modes: directory episode
-// detection and an explicit playlist.
-type nextProvider func(current core.CastRequest) (core.CastRequest, bool)
-
-// nextEpisode advances to the next episode of the same show in the current file's
-// directory (see internal/nextep), carrying the subtitle/codec options forward.
-func nextEpisode(cur core.CastRequest) (core.CastRequest, bool) {
-	n, ok, _ := nextep.Find(cur.File)
-	if !ok {
-		return core.CastRequest{}, false
-	}
-	cur.File = n
-	cur.Subtitle.Sidecar = "" // sidecar is file-specific; let auto-detect re-find it
-	return cur, true
-}
-
-// runCast casts req.File and, when the file ends (or the user presses "n"),
-// advances via next until the sequence is exhausted or the user quits. autoNext
+// runCast casts seq's current item and, when it ends (or the user presses "n"
+// or "p"), steps through seq until it is exhausted or the user quits. autoNext
 // gates only the automatic on-end advance; an explicit "n" always advances if
-// there is a next item.
+// there is a next item, and "p" is offered only when there is a previous one.
 //
 // The TUI comes up first: tui.Start owns the terminal immediately and shows a
 // connecting screen while app.Start runs in its goroutine, so there is no
 // window where the terminal is cooked (keys echoing) during discovery/probe/
 // SetURI. Core's events are routed into that screen for the duration.
-func runCast(app *core.App, req core.CastRequest, next nextProvider, autoNext bool) error {
+func runCast(app *core.App, seq sequence, autoNext bool) error {
 	for {
+		req := seq.Current()
+		_, hasPrev := seq.Peek(-1)
 		outcome, ctrl, runErr := tui.Start(filepath.Base(req.File),
 			func(ctx context.Context, emit func(string)) (tui.Controller, tui.Options, error) {
 				// Route cast-phase events into the TUI (which owns the terminal);
@@ -368,6 +355,7 @@ func runCast(app *core.App, req core.CastRequest, next nextProvider, autoNext bo
 					SubInfo:   cast.SubInfo(),
 					AudioInfo: cast.AudioInfo(),
 					HasVolume: cast.HasVolume(),
+					HasPrev:   hasPrev,
 				}, nil
 			})
 		app.SetEventSink(report) // back to stdout for anything outside the TUI
@@ -378,19 +366,28 @@ func runCast(app *core.App, req core.CastRequest, next nextProvider, autoNext bo
 			return runErr
 		}
 
-		advance := outcome == tui.OutcomeNext ||
-			(outcome == tui.OutcomeEnded && autoNext)
-		if !advance {
-			return nil
+		dir := stepFor(outcome, autoNext)
+		if dir == 0 || !seq.Move(dir) {
+			return nil // quit, or the sequence is exhausted
 		}
-
-		nreq, ok := next(req)
-		if !ok {
-			return nil // sequence exhausted
+		label := "Up next:"
+		if dir < 0 {
+			label = "Going back to:"
 		}
-		fmt.Println("Up next:", filepath.Base(nreq.File))
-		req = nreq
+		fmt.Println(label, filepath.Base(seq.Current().File))
 	}
+}
+
+// stepFor maps how the TUI ended to a step through the sequence: +1 next, -1
+// previous, 0 stop.
+func stepFor(outcome tui.Outcome, autoNext bool) int {
+	switch {
+	case outcome == tui.OutcomeNext, outcome == tui.OutcomeEnded && autoNext:
+		return 1
+	case outcome == tui.OutcomePrev:
+		return -1
+	}
+	return 0
 }
 
 // runPlaylist casts the entries of a playlist file in order. Missing or
@@ -406,21 +403,7 @@ func runPlaylist(app *core.App, base core.CastRequest, path string) error {
 	if len(files) == 0 {
 		return fmt.Errorf("playlist %q has no playable files", path)
 	}
-
-	i := 0
-	next := func(core.CastRequest) (core.CastRequest, bool) {
-		if i >= len(files) {
-			return core.CastRequest{}, false
-		}
-		r := base
-		r.File = files[i]
-		r.Subtitle.Sidecar = "" // sidecar applies only to a single file
-		i++
-		return r, true
-	}
-
-	first, _ := next(core.CastRequest{}) // len(files) > 0, so this is non-empty
-	return runCast(app, first, next, true)
+	return runCast(app, newPlaylistSeq(base, files), true)
 }
 
 // resumeFile returns the most recently played video, or the next episode after
