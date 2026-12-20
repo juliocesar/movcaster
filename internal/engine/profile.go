@@ -1,5 +1,7 @@
 package engine
 
+import "time"
+
 // Profile declares what a device can actually play. The hard part of supporting
 // a new TV is rarely the protocol — it is this data. Engines ship a conservative
 // default; --probe-device refines it per device into a config override.
@@ -45,6 +47,13 @@ type Profile struct {
 	// safe default until --probe-device shows the device plays multichannel
 	// TranscodeAudio, since a device may refuse what it cannot decode.
 	TranscodeAudioChannels int
+
+	// Refused lists the streams this device recently failed to decode, by
+	// stream signature (opaque here; built by the transcode package), each
+	// mapped to when the refusal expires. Learned at runtime, never shipped by
+	// an engine: a stream listed here is re-encoded even when the sets above
+	// accept its codec.
+	Refused map[string]time.Time
 }
 
 // SoftSubFormat is the preferred soft-subtitle format, or SubFormatNone when the

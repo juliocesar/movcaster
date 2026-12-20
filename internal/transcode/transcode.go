@@ -20,6 +20,13 @@ type Plan struct {
 	// AudioChannels is the re-encoded audio's channel count (with Audio): the
 	// source's, capped by the profile. 0 when unknown, which means stereo.
 	AudioChannels int
+
+	// RefusedAudio / RefusedVideo name the stream signature the device refused
+	// (Profile.Refused) when that refusal is what changed the plan: the copied
+	// source stream, or for audio the multichannel re-encode that was dropped to
+	// stereo. "" when no refusal was involved.
+	RefusedAudio string
+	RefusedVideo string
 }
 
 // Needed reports whether the file cannot be direct-played as is.
@@ -50,8 +57,20 @@ func Needs(mi *probe.MediaInfo, p engine.Profile, audioTrack int) Plan {
 	if mi.Container != "" && p.Containers != nil && !p.Containers[mi.Container] {
 		plan.Remux = true
 	}
+	// A stream this device recently failed to decode is re-encoded even when the
+	// profile says it plays: the device has shown otherwise.
+	if sig := SourceVideoSig(mi); !plan.Video && refused(p, sig) {
+		plan.Video, plan.RefusedVideo = true, sig
+	}
+	if sig := SourceAudioSig(mi, audioTrack); !plan.Audio && refused(p, sig) {
+		plan.Audio, plan.RefusedAudio = true, sig
+	}
 	if plan.Audio {
-		plan.AudioChannels = reencodeChannels(channels, p)
+		var dropped string
+		plan.AudioChannels, dropped = reencodeChannels(channels, p)
+		if dropped != "" && plan.RefusedAudio == "" {
+			plan.RefusedAudio = dropped
+		}
 	}
 	return plan
 }
@@ -64,7 +83,7 @@ func ForceAll(mi *probe.MediaInfo, p engine.Profile, audioTrack int) Plan {
 	if mi != nil {
 		_, channels = chosenAudio(mi, audioTrack)
 	}
-	plan.AudioChannels = reencodeChannels(channels, p)
+	plan.AudioChannels, _ = reencodeChannels(channels, p)
 	return plan
 }
 
@@ -79,8 +98,10 @@ func chosenAudio(mi *probe.MediaInfo, audioTrack int) (codec string, channels in
 
 // reencodeChannels is how many channels a re-encoded track keeps: the source's,
 // capped by the profile's TranscodeAudioChannels (0 = stereo) and its
-// MaxAudioChannels limit. An unknown source count yields stereo.
-func reencodeChannels(src int, p engine.Profile) int {
+// MaxAudioChannels limit. An unknown source count yields stereo. A multichannel
+// re-encode the device has refused (Profile.Refused) drops to stereo, and its
+// signature comes back as dropped ("" otherwise).
+func reencodeChannels(src int, p engine.Profile) (ch int, dropped string) {
 	limit := p.TranscodeAudioChannels
 	if limit <= 0 {
 		limit = 2
@@ -91,7 +112,11 @@ func reencodeChannels(src int, p engine.Profile) int {
 	if src <= 0 {
 		src = 2 // unknown: never guess surround
 	}
-	return min(src, limit)
+	ch = min(src, limit)
+	if sig := reencodedAudioSig(p, ch); ch > 2 && refused(p, sig) {
+		return 2, sig
+	}
+	return ch, ""
 }
 
 // audioArgs is the audio re-encode: the profile's codec at the plan's channel
