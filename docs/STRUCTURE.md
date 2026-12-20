@@ -58,9 +58,12 @@ engine's) or, with `-t`, `PrepareWithProfile` against the resolved device.
   `Pause/Stop/Seek/Status/HasVolume/Volume/SetVolume/Mute/Close`. `Seek` on
   non-seekable media returns `ErrNotSeekable` → callers seek-restart.
 - `PlayerState` — the normalized transport vocabulary
-  (`Unknown/Idle/Buffering/Playing/Paused/Stopped/Finished`). Nothing outside an
-  engine string-matches a protocol state. `State{Player, Pos, Dur, Native}` —
-  `Native` is for MOVCASTER_VERBOSE only.
+  (`Unknown/Idle/Buffering/Playing/Paused/Stopped/Finished/Failed`). Nothing
+  outside an engine string-matches a protocol state. `State{Player, Pos, Dur,
+  Failure, Native}` — `Native` is for MOVCASTER_VERBOSE only. `Failed` means the
+  device gave up on the media and is never an end of media; `Failure` says why:
+  `FailureDecode` (core retries with safer streams), `FailureOther`, or
+  `FailureUnknown` (failed, cause not reported yet).
 - `Media{URL,Title,MIME,Duration,Seekable,StartAt,Subtitle}` — neutral;
   `StartAt` is honored at Load by engines with `Profile.HonorsStartAt` (Cast),
   ignored by DLNA (caller seeks after Play). `Subtitle{URL,Format,MIME,...}`,
@@ -71,7 +74,9 @@ engine's) or, with `-t`, `PrepareWithProfile` against the resolved device.
   preference order (empty = no soft path, burn everything),
   `HonorsStartAt`, `LoadStartsPlayback`, transcode targets, and
   `TranscodeAudioChannels` (most channels a re-encoded track keeps; 0 = stereo
-  until a probe shows the device plays multichannel AAC).
+  until a probe shows the device plays multichannel AAC). `Refused` (stream
+  signature → expiry) is never shipped by an engine: core fills it with what the
+  device was learned to refuse during casts.
 - `registry.go` — `Register` (from `engine/all` inits), `Engines`, `Lookup`,
   `DiscoverAll` (concurrent, one engine's failure never blocks another),
   `ResolveTarget` (bare IP → try engines in order; `engine:host` prefix or
@@ -125,7 +130,10 @@ engine's) or, with `-t`, `PrepareWithProfile` against the resolved device.
   idempotent (PLAY only when PAUSED). `Status` serves the last pushed
   MEDIA_STATUS, extrapolating position by wall time while PLAYING, refreshing
   with GET_STATUS past 5s. `IDLE + idleReason FINISHED` → `StateFinished`
-  (clean auto-advance). `Close` CLOSEs the virtual connections but **never**
+  (clean auto-advance). `IDLE + idleReason ERROR` → `StateFailed`, its cause
+  from the pushed `ERROR` message's `detailedErrorCode` (kept per Load: 102,
+  104, 110 → `FailureDecode`, other codes → `FailureOther`, none yet →
+  `FailureUnknown`). `Close` CLOSEs the virtual connections but **never**
   sends receiver STOP (that blacks the TV to its home screen).
 - `discover.go` — zeroconf browse of `_googlecast._tcp` (TXT: `fn` name, `id`
   UUID, `md` model). macOS risk: UDP 5353 is shared with mDNSResponder; if
@@ -197,7 +205,8 @@ before (event reporting).
   return the `Cast`; the slow tail (`sess.Play`, then the post-Play resume seek
   only when `!HonorsStartAt`) runs in a background goroutine with its own 45s
   ctx. While it runs, `starting` (atomic) short-circuits the read/control
-  methods so the TUI renders instantly and shows buffering.
+  methods so the TUI renders instantly and shows buffering. Once it is done the
+  first delivery's trial starts (see decode fallback below).
 - `Cast` — the live handle. `Position`/`PlayerState` read one cached
   `sess.Status` per poll beat (500ms cache — on DLNA a Status is two SOAP
   calls, so per-second SOAP volume is unchanged vs the pre-engine code);
@@ -218,17 +227,44 @@ before (event reporting).
 - Live switching: `SubtitleChoices/ActiveSubtitle/SetSubtitle` and
   `AudioChoices/ActiveAudio/AudioInfo/SetAudio` share `restartWith`, which
   rebuilds delivery from the live `subOpts` + `audio` (each switch keeps the
-  other's choice) at the current position, records the new delivery state
-  *before* the TV handshake (the server already serves it, so a failed
-  handshake must not leave seeks restarting the old stream), then `Load`+`Play`
-  and `StartAt` or a post-Play `Seek` per the profile.
-- `buildDelivery(srv, media, abs, tmpDir, info, subOpts, audio, force, ss, prof)` —
-  baseline direct-play → `subs.Decide(prof)` + `codecPlan(prof)` (computed
-  before subtitles: any transcode/remux rebases the stream, so `subOffset = ss`
-  when `Kind != TranscodeNone`) → `applySubtitles` → codec/remux fallback via
-  `transcode.Args(abs, ss, prof, plan, audio)`. Labels: "transcode" / "remux"
-  (container) / "soft: …" / "burn-in: …"; an audio-track-only remux has no label
-  (the `Audio:` line reports it).
+  other's choice) at the current position via `restartAt`, which records the
+  new delivery state *before* the TV handshake (the server already serves it,
+  so a failed handshake must not leave seeks restarting the old stream), then
+  `Load`+`Play` and `StartAt` or a post-Play `Seek` per the profile. A switch
+  is a new delivery with its own trial.
+- `buildDelivery(srv, media, abs, tmpDir, info, subOpts, audio, force, ss, prof, fb)
+  delivery` — baseline direct-play → `subs.Decide(prof)` + `codecPlan(prof, fb)`
+  (computed before subtitles: any transcode/remux rebases the stream, so
+  `subOffset = ss` when `Kind != TranscodeNone`) → `applySubtitles` →
+  codec/remux fallback via `transcode.Args(abs, ss, prof, plan, audio)`. Returns
+  `delivery{label, build, resoft, audioSig, videoSig, refusedAudio,
+  refusedVideo}`: the signatures of what the device receives (empty for a
+  stream already in its safe form, and for burn-in and mux-soft, which get no
+  retries) and the learned refusals that shaped it. Labels: "transcode" /
+  "remux" (container) / "soft: …" / "burn-in: …"; an audio-track-only remux
+  has no label (the `Audio:` line reports it).
+- Decode fallback (fallback.go) — discovering at play time what a device
+  refuses, at no cost when a file plays. Every delivery (Start, `restartWith`, a
+  retry) gets a trial: `watchTrial` polls the shared status cache until 8s of
+  continuous PLAYING (accepted), 60s (stops watching), a newer delivery (`gen`),
+  or `StateFailed` (a `FailureUnknown` gets 2s, reading fresh, for its cause).
+  On `FailureDecode` it climbs `fallbackSteps(audioSig, videoSig)`: `Fallback{
+  SafeAudio}` (stereo AAC), `{SafeVideo}` (libx264 4:2:0), both; a step that
+  would change nothing is left out. Each step re-points the TV at the failed
+  delivery's start position while `recovering` (atomic) makes `PlayerState`
+  read buffering and `Seek` a no-op. The step that plays blames the streams it
+  replaced: `learnRefusals` stores them for `refusalTTL` (14 days) and they
+  join `c.profile.Refused`, so later rebuilds send the safe form without a
+  retry. A step that also fails teaches nothing. `FailureOther`, nothing to
+  blame, or a ladder run out → `giveUp` (`failed`; `Seek` returns
+  `errUnplayable`). `Notice()` says what happened: amber for a failure, a
+  retry and its outcome, dim for a learned refusal shaping a later cast.
+- Learned refusals (learned.go) — `config.LearnedRefusals["engine:host"]`,
+  each `{sig, learned, until}`. `DeviceProfile` / `planningProfile` merge the
+  unexpired ones into `Profile.Refused` (`profileFor`); after `until` the
+  original stream is tried again (a TV's abilities change with firmware and
+  with what its audio output is plugged into). `--probe-device` clears them.
+  `App` takes a clock (`Options.Now`) for testable expiry.
 - `TranscodeKind` = None | Burn | Codec | **Remux** (copy-only: the container is
   unsupported (`TranscodePlan.Remux`), or the file has several audio tracks and
   must carry only the chosen one — a remux costs no encoding). The remux streams through the
@@ -241,12 +277,12 @@ before (event reporting).
   (container, video, audio) matrix + a 10-bit HEVC variant + 4K + 5.1 limit
   probes, casts each, and passes it only when it plays to the end
   (`StateFinished`; a receiver that can't decode reports PLAYING and then
-  errors back to IDLE). A failed variant drops its codec. Derives a
+  `StateFailed`, or IDLE on an engine without a failure signal). A failed variant drops its codec. Derives a
   `config.ProfileOverride` (axis supported when ANY tuple carrying it played;
   a skipped clip — missing local encoder — says nothing) and saves it under
   `device_profiles["engine:host"]` when at least one clip played (a run where
-  nothing played says nothing about the device). Honest about limits: a test
-  tone is not a real track.
+  nothing played says nothing about the device), clearing the device's learned
+  refusals. Honest about limits: a test tone is not a real track.
 - `inhibitSleep()` (power_darwin.go) — `caffeinate -i` for the cast's lifetime.
 - `resumeOffset`, `hostOf`, `mimeForExt`, `clock`, `sleepCtx` helpers.
 
@@ -301,7 +337,15 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   track's codec and channels; `Remux` = container mismatch only.
   `AudioChannels` (with `Audio`) = the source's count capped by
   `TranscodeAudioChannels` / `MaxAudioChannels`, stereo when unknown (never
-  upmixed). `ForceAll` is the `--transcode` plan.
+  upmixed). `ForceAll` is the `--transcode` plan. A copied stream whose
+  signature is in `Profile.Refused` is re-encoded (`Plan.RefusedAudio/Video`
+  name it), and a refused multichannel re-encode drops to stereo.
+- `signature.go` — stream signatures, opaque outside this package:
+  `audio:<codec>/<profile>/<N>ch`, `video:<codec>/<profile>/<pix_fmt>/<height>`.
+  `SourceAudioSig/SourceVideoSig`, `DeliveredSigs(mi, prof, plan, a)` (copied =
+  the source's; a video or stereo audio re-encode = "" since it is the safe
+  form; a multichannel re-encode = its output's, which matches a source track
+  of the same kind), `DescribeSig` ("aac 5.1", "h264 High 1080p").
 - `Args(input, ss, profile, plan, audio)` — fragmented MP4 on pipe with the
   profile's transcode targets, mapping only `AudioMap(a)` = `0:a:N?`; a
   remux-only (or empty) plan copies both streams. Audio re-encodes at the
@@ -313,7 +357,9 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   SetVolume/Mute`. Deals only in `engine.PlayerState`; zero protocol strings.
 - End-of-media: `StateFinished` ends immediately (Cast's clean signal); the
   `everPlayed` + `maxProgress`-within-`endGuard` inference is kept for
-  `Stopped`/`Idle` (DLNA has to guess).
+  `Stopped`/`Idle` (DLNA has to guess). `StateFailed` (`✕ FAILED`) never ends.
+- Notice: the optional `NoticeController.Notice() (text, warn)` is polled with
+  the position and rendered under the status row (amber when warn, else dim).
 - Track picker: one overlay shared by subtitles (`s`) and audio (`a`, via the
   optional `AudioController`; opens only with 2+ tracks), keyed by `menuKind`.
   `switchDoneMsg` ends either switch and refreshes both header labels.
@@ -327,7 +373,7 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   seeking/switching) as before.
 
 ### `internal/config` — persistence
-- `Config{LastDeviceHost, LastDeviceEngine, DeviceProfiles}` at
+- `Config{LastDeviceHost, LastDeviceEngine, DeviceProfiles, LearnedRefusals}` at
   `os.UserConfigDir()/movcaster/config.json`. `LastDeviceEngine` empty (old
   config) = try every engine against the host — never fail on an old config.
   `DeviceProfiles` maps `"engine:host"` → `ProfileOverride{containers,
@@ -336,7 +382,9 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   probe sets `transcode_audio_channels: 6` when its 5.1 AAC clip played, so
   Dolby/DTS tracks a Cast receiver refuses re-encode to 5.1 AAC, not stereo.
   Burn-in (`subs.BurnArgs`) still re-encodes audio to stereo AAC on every
-  engine.
+  engine. `LearnedRefusals` maps `"engine:host"` → `[]Refusal{sig, learned,
+  until}` (see core's learned refusals); kept apart from `DeviceProfiles`
+  because it is learned while playing and expires.
 
 ### `internal/resume`, `internal/nextep`, `internal/playlist`
 Unchanged: playback-position persistence + fuzzy `--resume-last` ranking;
@@ -412,14 +460,20 @@ Cast-engine specific — all live in `internal/engine/googlecast`:
   is not absence on some receivers.
 - **A receiver reports PLAYING before it has decoded anything** — an
   undecodable stream goes PLAYING, then `ERROR detailedErrorCode 102`, then
-  IDLE. Judge playability by reaching FINISHED (the prober does), never by
-  PLAYING alone.
+  `IDLE/ERROR` (→ `StateFailed`). Judge playability by reaching FINISHED (the
+  prober does) or by playing a while (a cast's trial: 8s), never by PLAYING
+  alone.
+- **A probed profile goes stale** — the TCL played 5.1 AAC on 2026-11-16 and
+  refused it (code 102) on 2026-12-19, its own probe clip included. Hence the
+  decode fallback and its expiring learned refusals: never treat a profile as
+  permanent truth.
 - **MEDIA_STATUS lists no AUDIO track** (only TEXT/VIDEO, even for AAC), so
   whether audio is actually heard cannot be read from the receiver; it is a
   human check.
 - **Observed on a TCL C6K (Google TV, Android 14), 2026-11-16**: its Default
   Media Receiver plays MKV, HEVC Main and Main 10, AV1, AC-3, E-AC-3, DTS, 4K
-  and 5.1 AAC (all probe clips to FINISHED). `SET_VOLUME` on the receiver
+  and 5.1 AAC (all probe clips to FINISHED). On 2026-12-19 it refused 5.1 AAC
+  (probe clip and real files alike) while everything else still played. `SET_VOLUME` on the receiver
   namespace drives the TV's master volume. Native SEEK on direct-play and
   seek-restart on a LIVE pipe both land in ~1s; a live HEVC 10-bit → h264
   burn-in keeps real time. Once the sender closes, the receiver app exits

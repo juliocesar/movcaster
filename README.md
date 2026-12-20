@@ -125,6 +125,18 @@ a TV that handles them (most recent Google TVs do) plays them untouched.
 Audio the TV can't play is converted to AAC, keeping 5.1 when the probe showed
 the TV plays 5.1.
 
+### When the TV can't decode a file
+
+TVs change their minds: a firmware update or a soundbar plugged in can make a
+TV refuse audio it played last month. When the TV reports it can't decode what
+movcaster sent, movcaster retries on its own from the same spot: first with the
+audio converted to stereo, then with the video converted, then both. The control
+panel says what's happening. The retry that works tells movcaster what the TV
+refused, and it remembers that for 14 days, so the next file like it goes
+straight to the working version. After 14 days it tries the original again, in
+case the TV changed back. `--info` lists what's remembered, and
+`--probe-device` clears it. This works on Google TVs today.
+
 ### TUI controls
 
 Once it's playing you get a little control panel:
