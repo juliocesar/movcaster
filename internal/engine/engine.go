@@ -99,6 +99,9 @@ const (
 	StatePaused
 	StateStopped
 	StateFinished // played to the end: drives auto-advance
+	// StateFailed: the device gave up on the media (State.Failure says why).
+	// It is never an end of media, so it must not drive auto-advance.
+	StateFailed
 )
 
 func (s PlayerState) String() string {
@@ -115,15 +118,35 @@ func (s PlayerState) String() string {
 		return "stopped"
 	case StateFinished:
 		return "finished"
+	case StateFailed:
+		return "failed"
 	default:
 		return "unknown"
 	}
 }
 
+// FailureKind is why a device gave up on the media (with StateFailed).
+type FailureKind int
+
+const (
+	FailureNone FailureKind = iota
+	// FailureUnknown: the device reported a failure but not (yet) its cause.
+	// A Cast receiver sends the error code and the failed status as separate
+	// messages, so a snapshot can fall between them.
+	FailureUnknown
+	// FailureDecode: the device could not decode or does not support a stream.
+	// Core answers it by retrying with safer streams.
+	FailureDecode
+	// FailureOther: any other failure (network, aborted fetch, ...).
+	FailureOther
+)
+
 // State is one transport snapshot.
 type State struct {
 	Player   PlayerState
 	Pos, Dur time.Duration
+	// Failure is set only when Player is StateFailed.
+	Failure FailureKind
 	// Native is the raw protocol state, for MOVCASTER_VERBOSE logging only.
 	// Nothing may branch on it.
 	Native string

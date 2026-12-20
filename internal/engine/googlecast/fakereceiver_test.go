@@ -35,6 +35,21 @@ type fakeReceiver struct {
 	loadFailCode int
 	// status is what GET_STATUS (media) reports.
 	status mediaStatus
+	// mediaConn is the connection media messages arrive on, so a test can push
+	// unsolicited messages (ERROR, MEDIA_STATUS) the way a receiver does.
+	mediaConn net.Conn
+	mediaPeer string
+}
+
+// pushMedia sends an unsolicited media-namespace message to the sender.
+func (f *fakeReceiver) pushMedia(payload any) {
+	f.mu.Lock()
+	c, peer := f.mediaConn, f.mediaPeer
+	f.mu.Unlock()
+	if c == nil {
+		f.t.Fatal("pushMedia before any media message")
+	}
+	f.send(c, peer, nsMedia, payload)
 }
 
 const (
@@ -213,6 +228,7 @@ func (f *fakeReceiver) handleMedia(c net.Conn, m *castMessage, body map[string]a
 
 	f.mu.Lock()
 	f.mediaCalls = append(f.mediaCalls, typ)
+	f.mediaConn, f.mediaPeer = c, m.sourceID
 	f.mu.Unlock()
 
 	switch typ {

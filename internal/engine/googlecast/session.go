@@ -34,6 +34,7 @@ type session struct {
 	seekable       bool          // the currently loaded media supports SEEK
 	duration       time.Duration // from Load (a LIVE pipe reports none itself)
 	last           mediaStatus   // most recent status
+	errorCode      int           // detailedErrorCode of the last ERROR message since Load
 	lastAt         time.Time     // when it arrived (drives extrapolation)
 	haveStatus     bool
 }
@@ -70,13 +71,27 @@ func newSession(ctx context.Context, host string) (*session, error) {
 	return s, nil
 }
 
-// onMediaMessage keeps the status cache current from pushed MEDIA_STATUS.
+// onMediaMessage keeps the status cache current from pushed MEDIA_STATUS, and
+// records the code of a pushed ERROR. A receiver that cannot decode the media
+// sends ERROR (detailedErrorCode 102 on the TCL) and then MEDIA_STATUS
+// IDLE/ERROR; the code is the only hint at why.
 func (s *session) onMediaMessage(_ string, payload json.RawMessage) {
 	var msg struct {
-		Type   string        `json:"type"`
-		Status []mediaStatus `json:"status"`
+		Type              string        `json:"type"`
+		DetailedErrorCode int           `json:"detailedErrorCode"`
+		Status            []mediaStatus `json:"status"`
 	}
-	if err := json.Unmarshal(payload, &msg); err != nil || msg.Type != "MEDIA_STATUS" || len(msg.Status) == 0 {
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	if msg.Type == "ERROR" {
+		logf("media ERROR detailedErrorCode=%d", msg.DetailedErrorCode)
+		s.mu.Lock()
+		s.errorCode = msg.DetailedErrorCode
+		s.mu.Unlock()
+		return
+	}
+	if msg.Type != "MEDIA_STATUS" || len(msg.Status) == 0 {
 		return
 	}
 	s.mu.Lock()
@@ -97,6 +112,8 @@ func loadErrorText(code int) string {
 		return "media unknown"
 	case 101:
 		return "media load failed (usually network or CORS)"
+	case 102:
+		return "media decode error"
 	case 104:
 		return "source not supported"
 	case 110:
@@ -150,6 +167,11 @@ func (s *session) Load(ctx context.Context, m engine.Media) error {
 		// is not the same as absence on some receiver versions.
 		payload["activeTrackIds"] = []int{1}
 	}
+
+	// A new media item starts with a clean error slate.
+	s.mu.Lock()
+	s.errorCode = 0
+	s.mu.Unlock()
 
 	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -271,6 +293,9 @@ func (s *session) Status(ctx context.Context) (engine.State, error) {
 		Pos:    time.Duration(s.last.CurrentTime * float64(time.Second)),
 		Native: nativeLabel(s.last.PlayerState, s.last.IdleReason),
 	}
+	if st.Player == engine.StateFailed {
+		st.Failure = failureKind(s.errorCode)
+	}
 	if s.last.Media != nil && s.last.Media.Duration > 0 {
 		st.Dur = time.Duration(s.last.Media.Duration * float64(time.Second))
 	} else {
@@ -297,12 +322,31 @@ func mapPlayerState(playerState, idleReason string) engine.PlayerState {
 	case "BUFFERING", "LOADING":
 		return engine.StateBuffering
 	case "IDLE":
-		if idleReason == "FINISHED" {
+		switch idleReason {
+		case "FINISHED":
 			return engine.StateFinished
+		case "ERROR":
+			return engine.StateFailed
 		}
 		return engine.StateIdle
 	default:
 		return engine.StateUnknown
+	}
+}
+
+// failureKind classifies a receiver ERROR's detailedErrorCode. 102 (decode) is
+// what the TCL sends for a stream it cannot decode; 104 (source not supported)
+// and 110 (source buffer failure, which is how an unsupported codec fails in the
+// receiver's media pipeline) mean the same thing for our purposes. 0 means the
+// ERROR message has not arrived (yet).
+func failureKind(code int) engine.FailureKind {
+	switch code {
+	case 0:
+		return engine.FailureUnknown
+	case 102, 104, 110:
+		return engine.FailureDecode
+	default:
+		return engine.FailureOther
 	}
 }
 

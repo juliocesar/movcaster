@@ -195,6 +195,7 @@ func TestStateMapping(t *testing.T) {
 		{"IDLE", "FINISHED", engine.StateFinished},
 		{"IDLE", "", engine.StateIdle},
 		{"IDLE", "CANCELLED", engine.StateIdle},
+		{"IDLE", "ERROR", engine.StateFailed},
 		{"BUFFERING", "", engine.StateBuffering},
 		{"PLAYING", "", engine.StatePlaying},
 		{"PAUSED", "", engine.StatePaused},
@@ -202,6 +203,58 @@ func TestStateMapping(t *testing.T) {
 	for _, c := range cases {
 		if got := mapPlayerState(c.player, c.idle); got != c.want {
 			t.Errorf("mapPlayerState(%s,%s) = %v, want %v", c.player, c.idle, got, c.want)
+		}
+	}
+}
+
+// A receiver that cannot decode the media reports PLAYING, then pushes ERROR
+// with a detailedErrorCode, then MEDIA_STATUS IDLE/ERROR (observed on the TCL
+// with 5.1 AAC: code 102). Status turns that into StateFailed with the cause.
+func TestDecodeErrorBecomesFailed(t *testing.T) {
+	cases := []struct {
+		code int
+		want engine.FailureKind
+	}{
+		{102, engine.FailureDecode},
+		{104, engine.FailureDecode},
+		{110, engine.FailureDecode},
+		{103, engine.FailureOther},
+		{0, engine.FailureUnknown}, // no ERROR message (yet)
+	}
+	for _, c := range cases {
+		f, s := startSession(t)
+		if err := s.Load(context.Background(), engine.Media{URL: "http://h/m.mkv", MIME: "video/x-matroska", Seekable: true}); err != nil {
+			t.Fatal(err)
+		}
+		if c.code != 0 {
+			f.pushMedia(map[string]any{"type": "ERROR", "requestId": 0, "detailedErrorCode": c.code, "itemId": 1})
+		}
+		f.pushMedia(map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{map[string]any{
+			"mediaSessionId": 7, "playerState": "IDLE", "idleReason": "ERROR", "currentTime": 0,
+		}}})
+
+		deadline := time.Now().Add(2 * time.Second)
+		var st engine.State
+		for time.Now().Before(deadline) {
+			st, _ = s.Status(context.Background())
+			if st.Player == engine.StateFailed {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if st.Player != engine.StateFailed || st.Failure != c.want {
+			t.Errorf("code %d: state = %v failure = %v, want failed/%v", c.code, st.Player, st.Failure, c.want)
+		}
+
+		// A new Load starts clean: the old error must not leak into it.
+		if err := s.Load(context.Background(), engine.Media{URL: "http://h/m2.mp4", MIME: "video/mp4"}); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		code := s.errorCode
+		s.mu.Unlock()
+		if code != 0 {
+			t.Errorf("code %d: errorCode after a new Load = %d, want 0", c.code, code)
 		}
 	}
 }
