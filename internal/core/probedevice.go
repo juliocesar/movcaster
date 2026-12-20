@@ -140,6 +140,9 @@ func (a *App) ProbeDevice(ctx context.Context, target, only string) (*ProbeRepor
 				c.DeviceProfiles = map[string]config.ProfileOverride{}
 			}
 			c.DeviceProfiles[rep.Key] = rep.Override
+			// A probe re-measures the device, so what casts learned it refuses
+			// is superseded.
+			clearRefusals(c, rep.Key)
 		})
 		rep.Saved = true
 	}
@@ -211,6 +214,9 @@ func (a *App) probeOne(ctx context.Context, srv MediaServer, sess engine.Session
 				played = true
 			case engine.StateFinished:
 				out.Played = true
+			case engine.StateFailed:
+				out.Detail = "the device reported a playback error (decoder rejected it)"
+				deadline = time.Now() // fail now
 			case engine.StateIdle:
 				if played {
 					out.Detail = "started, then errored (decoder rejected it)"

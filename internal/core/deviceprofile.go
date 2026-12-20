@@ -6,20 +6,23 @@ import (
 )
 
 // DeviceProfile returns the device's effective profile: the engine default
-// merged with any config override for its "engine:host" key. This is what makes
-// a new TV genuinely cheap — ship a conservative engine default, then let
-// --probe-device widen it per device.
+// merged with any config override for its "engine:host" key, plus the streams
+// it has refused lately. This is what makes a new TV genuinely cheap — ship a
+// conservative engine default, then let --probe-device widen it per device and
+// casts narrow it where the device has since changed its mind.
 func (a *App) DeviceProfile(dev engine.Device) engine.Profile {
-	prof := dev.Profile()
-	overrides := a.store.Load().DeviceProfiles
-	if len(overrides) == 0 {
-		return prof
+	cfg := a.store.Load()
+	return a.profileFor(cfg, profileKey(dev), dev.Profile())
+}
+
+// profileFor applies the config's override and active refusals for key to an
+// engine's profile.
+func (a *App) profileFor(cfg config.Config, key string, prof engine.Profile) engine.Profile {
+	if o, ok := cfg.DeviceProfiles[key]; ok {
+		prof = applyOverride(prof, o)
 	}
-	o, ok := overrides[profileKey(dev)]
-	if !ok {
-		return prof
-	}
-	return applyOverride(prof, o)
+	prof.Refused = activeRefusals(cfg, key, a.now())
+	return prof
 }
 
 func profileKey(dev engine.Device) string { return dev.Engine() + ":" + dev.Host() }

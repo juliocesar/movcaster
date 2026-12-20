@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Config is the persisted state.
@@ -19,6 +20,19 @@ type Config struct {
 	// device, keyed by "engine:host" (e.g. "googlecast:192.168.1.20"). Filled by
 	// hand or pasted from `movcaster --probe-device` output.
 	DeviceProfiles map[string]ProfileOverride `json:"device_profiles,omitempty"`
+	// LearnedRefusals are the streams a device failed to decode during a cast,
+	// keyed like DeviceProfiles. Each lasts until its Until, after which the
+	// original stream is tried again. Kept apart from DeviceProfiles because
+	// they are learned while playing and expire, while a probe is measured.
+	LearnedRefusals map[string][]Refusal `json:"learned_refusals,omitempty"`
+}
+
+// Refusal is one stream signature (see the transcode package) a device failed
+// to decode, learned when a safer stream then played.
+type Refusal struct {
+	Sig     string    `json:"sig"`
+	Learned time.Time `json:"learned"`
+	Until   time.Time `json:"until"`
 }
 
 // ProfileOverride widens (or narrows) an engine's default profile for one

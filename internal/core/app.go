@@ -21,6 +21,7 @@ type App struct {
 	store     Store
 	resume    resumeStore
 	onEvent   func(Event)
+	clock     func() time.Time
 }
 
 // Options configures an App. All fields are optional; zero values wire the
@@ -34,6 +35,9 @@ type Options struct {
 	// left nil, the resume feature is disabled (e.g. in tests).
 	Resume  resumeStore
 	OnEvent func(Event)
+	// Now is the clock learned refusals are dated and expired by. Defaults to
+	// time.Now; tests pin it.
+	Now func() time.Time
 }
 
 // EventLevel distinguishes user-facing progress from warnings.
@@ -61,6 +65,10 @@ func New(opts Options) *App {
 		store:     opts.Store,
 		resume:    opts.Resume,
 		onEvent:   opts.OnEvent,
+		clock:     opts.Now,
+	}
+	if a.clock == nil {
+		a.clock = time.Now
 	}
 	if a.finder == nil {
 		a.finder = realFinder{}
@@ -73,6 +81,8 @@ func New(opts Options) *App {
 	}
 	return a
 }
+
+func (a *App) now() time.Time { return a.clock() }
 
 // SetEventSink swaps the destination for progress Events. The CLI uses this to
 // route cast-phase events into the TUI (which owns the terminal) instead of

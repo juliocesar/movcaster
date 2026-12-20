@@ -121,9 +121,7 @@ func (a *App) planningProfile(engineName string) (engine.Profile, string) {
 		if e, ok := engine.Lookup(engineName); ok {
 			prof := e.DefaultProfile()
 			if engineName == cfg.LastDeviceEngine {
-				if o, ok := cfg.DeviceProfiles[engineName+":"+cfg.LastDeviceHost]; ok {
-					prof = applyOverride(prof, o)
-				}
+				prof = a.profileFor(cfg, engineName+":"+cfg.LastDeviceHost, prof)
 			}
 			return prof, e.Name()
 		}
