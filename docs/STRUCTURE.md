@@ -74,7 +74,9 @@ engine's) or, with `-t`, `PrepareWithProfile` against the resolved device.
   preference order (empty = no soft path, burn everything),
   `HonorsStartAt`, `LoadStartsPlayback`, transcode targets, and
   `TranscodeAudioChannels` (most channels a re-encoded track keeps; 0 = stereo
-  until a probe shows the device plays multichannel AAC). `Refused` (stream
+  until a probe shows the device plays multichannel AAC). `ReportsFailures`
+  (Cast only): Status reports `StateFailed`, so core watches for decode
+  failures; DLNA leaves it false and pays no extra polling. `Refused` (stream
   signature → expiry) is never shipped by an engine: core fills it with what the
   device was learned to refuse during casts.
 - `registry.go` — `Register` (from `engine/all` inits), `Engines`, `Lookup`,
@@ -244,8 +246,9 @@ before (event reporting).
   "remux" (container) / "soft: …" / "burn-in: …"; an audio-track-only remux
   has no label (the `Audio:` line reports it).
 - Decode fallback (fallback.go) — discovering at play time what a device
-  refuses, at no cost when a file plays. Every delivery (Start, `restartWith`, a
-  retry) gets a trial: `watchTrial` polls the shared status cache until 8s of
+  refuses, at no cost when a file plays. On an engine with
+  `Profile.ReportsFailures`, every delivery (Start, `restartWith`, a retry)
+  gets a trial: `watchTrial` polls the shared status cache until 8s of
   continuous PLAYING (accepted), 60s (stops watching), a newer delivery (`gen`),
   or `StateFailed` (a `FailureUnknown` gets 2s, reading fresh, for its cause).
   On `FailureDecode` it climbs `fallbackSteps(audioSig, videoSig)`: `Fallback{

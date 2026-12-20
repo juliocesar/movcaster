@@ -37,6 +37,12 @@ type Profile struct {
 	// engine must make idempotent.
 	LoadStartsPlayback bool
 
+	// ReportsFailures: the engine's Status reports StateFailed with a cause
+	// when the device gives up on the media. Core watches a new delivery for a
+	// decode failure (and retries with safer streams) only on such engines, so
+	// an engine that can't tell pays no extra status polling.
+	ReportsFailures bool
+
 	// Transcode targets used when the profile is not satisfied.
 	TranscodeVideo     string // "libx264"
 	TranscodeAudio     string // "aac"

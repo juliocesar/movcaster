@@ -41,6 +41,7 @@ func tclProfile() engine.Profile {
 		AudioCodecs:            codecSet("aac", "ac3"),
 		SubFormats:             []engine.SubFormat{engine.SubFormatVTT},
 		HonorsStartAt:          true,
+		ReportsFailures:        true,
 		TranscodeVideo:         "libx264",
 		TranscodeAudio:         "aac",
 		TranscodeContainer:     "mp4",
@@ -389,5 +390,24 @@ func TestRefusalNotice(t *testing.T) {
 	}
 	if refusalNotice(delivery{}, prof) != "" {
 		t.Error("no refusal, no notice")
+	}
+}
+
+// An engine whose Status cannot report failures (DLNA) gets no watcher at all:
+// no extra status polling for a signal that never comes.
+func TestNoTrialWithoutFailureReports(t *testing.T) {
+	sess := &scriptedSession{react: func(int) engine.State { return failed(engine.FailureDecode) }}
+	c, _ := trialCast(t, sess, &lockedStore{})
+	c.mu.Lock()
+	c.profile.ReportsFailures = false
+	c.gen++ // retire the watcher trialCast started, then start one under the new profile
+	gen := c.gen
+	c.mu.Unlock()
+	done := make(chan struct{})
+	go func() { c.watchTrial(gen, 0); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchTrial should return at once")
 	}
 }

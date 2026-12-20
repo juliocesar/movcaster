@@ -96,11 +96,16 @@ type ladder struct {
 }
 
 // watchTrial watches delivery gen, which started playing at from, until it has
-// played trialPass (accepted), trialWindow runs out, a newer delivery replaces
-// it, or the device fails on it. It waits out the start handshake first.
+// played long enough to count as accepted, the trial window runs out, a newer
+// delivery replaces it, or the device fails on it. It waits out the start
+// handshake first. Only engines whose Status reports failures get a watcher:
+// on the others (DLNA) it could see nothing and would only add control traffic.
 func (c *Cast) watchTrial(gen int, from time.Duration) {
 	ctx := c.live
-	if ctx == nil {
+	c.mu.Lock()
+	reports := c.profile.ReportsFailures
+	c.mu.Unlock()
+	if ctx == nil || !reports {
 		return
 	}
 	tt := c.trialTiming

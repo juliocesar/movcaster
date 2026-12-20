@@ -26,6 +26,8 @@ var defaultReceiverProfile = engine.Profile{
 	HonorsStartAt: true,
 	// autoplay:true makes Load start playback; Play stays idempotent.
 	LoadStartsPlayback: true,
+	// IDLE/ERROR plus the ERROR message's detailedErrorCode (see Status).
+	ReportsFailures:    true,
 	TranscodeVideo:     "libx264",
 	TranscodeAudio:     "aac",
 	TranscodeContainer: "mp4",
