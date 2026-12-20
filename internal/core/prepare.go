@@ -81,6 +81,10 @@ type TranscodePlan struct {
 	AudioTrack int  // the a:N stream the output carries
 	// AudioChannels is the re-encoded audio's channel count (with Audio).
 	AudioChannels int
+	// RefusedAudio / RefusedVideo: the stream signature a learned device
+	// refusal forced into a re-encode ("" when none did).
+	RefusedAudio string
+	RefusedVideo string
 }
 
 // Preparation is the result of planning a cast: probe + subtitle strategy. It
@@ -165,7 +169,7 @@ func (a *App) PrepareWithProfile(ctx context.Context, req CastRequest, prof engi
 
 	audio, aerr := selectAudio(p.Info, req.AudioTrack)
 	p.Audio = audio
-	p.Codec = codecPlan(p.Info, prof, req.ForceTranscode, audio)
+	p.Codec = codecPlan(p.Info, prof, req.ForceTranscode, audio, Fallback{})
 
 	dec, derr := subs.Decide(subs.Request{
 		Info:        p.Info,
@@ -310,16 +314,19 @@ func (p *Preparation) DescribeCodec() string {
 // codecPlan computes the transcode need for a profile and the chosen audio
 // track a:N (no subs involved): re-encode what the renderer can't play, else
 // remux copy-only when the container is unsupported or the file has other
-// tracks the TV could pick instead, else direct play.
-func codecPlan(info *probe.MediaInfo, prof engine.Profile, force bool, audio int) TranscodePlan {
+// tracks the TV could pick instead, else direct play. fb forces the safe form
+// of a stream on top (a decode-failure retry, see Fallback).
+func codecPlan(info *probe.MediaInfo, prof engine.Profile, force bool, audio int, fb Fallback) TranscodePlan {
 	plan := transcode.Needs(info, prof, audio)
 	if force {
 		plan = transcode.ForceAll(info, prof, audio)
 	}
+	plan = fb.apply(plan)
 	switch {
 	case plan.Video || plan.Audio:
 		return TranscodePlan{Kind: TranscodeCodec, Video: plan.Video, Audio: plan.Audio, Remux: plan.Remux,
-			AudioTrack: audio, AudioChannels: plan.AudioChannels}
+			AudioTrack: audio, AudioChannels: plan.AudioChannels,
+			RefusedAudio: plan.RefusedAudio, RefusedVideo: plan.RefusedVideo}
 	case plan.Remux || !directPlaysAudio(info):
 		return TranscodePlan{Kind: TranscodeRemux, Remux: plan.Remux, AudioTrack: audio}
 	default:
@@ -329,5 +336,6 @@ func codecPlan(info *probe.MediaInfo, prof engine.Profile, force bool, audio int
 
 // plan converts back to the transcode package's shape for Args.
 func (p TranscodePlan) plan() transcode.Plan {
-	return transcode.Plan{Video: p.Video, Audio: p.Audio, Remux: p.Remux, AudioChannels: p.AudioChannels}
+	return transcode.Plan{Video: p.Video, Audio: p.Audio, Remux: p.Remux, AudioChannels: p.AudioChannels,
+		RefusedAudio: p.RefusedAudio, RefusedVideo: p.RefusedVideo}
 }

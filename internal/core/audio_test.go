@@ -64,16 +64,16 @@ func TestSelectAudio(t *testing.T) {
 // remux; only a single-track file direct-plays.
 func TestCodecPlanAudioTrack(t *testing.T) {
 	for _, a := range []int{0, 1} {
-		if p := codecPlan(dualAudio(), defaultProfile, false, a); p.Kind != TranscodeRemux || p.Remux || p.Video || p.Audio || p.AudioTrack != a {
+		if p := codecPlan(dualAudio(), defaultProfile, false, a, Fallback{}); p.Kind != TranscodeRemux || p.Remux || p.Video || p.Audio || p.AudioTrack != a {
 			t.Fatalf("a:%d: %+v, want copy-only remux of a:%d", a, p, a)
 		}
 	}
 	single := &probe.MediaInfo{VideoCodec: "hevc", Audio: dualAudio().Audio[:1]}
-	if p := codecPlan(single, defaultProfile, false, 0); p.Kind != TranscodeNone {
+	if p := codecPlan(single, defaultProfile, false, 0, Fallback{}); p.Kind != TranscodeNone {
 		t.Fatalf("single track: %+v, want direct play", p)
 	}
 	// A codec need still wins, carrying the chosen track.
-	if p := codecPlan(&probe.MediaInfo{VideoCodec: "av1", Audio: dualAudio().Audio}, defaultProfile, false, 1); p.Kind != TranscodeCodec || !p.Video || p.AudioTrack != 1 {
+	if p := codecPlan(&probe.MediaInfo{VideoCodec: "av1", Audio: dualAudio().Audio}, defaultProfile, false, 1, Fallback{}); p.Kind != TranscodeCodec || !p.Video || p.AudioTrack != 1 {
 		t.Fatalf("av1 a:1: %+v", p)
 	}
 }
@@ -84,7 +84,7 @@ func TestBuildDeliveryAudioTrack(t *testing.T) {
 
 	s := &fakeServer{}
 	media := &engine.Media{}
-	label, build, _, err := a.buildDelivery(s, media, "/x/movie.mkv", t.TempDir(), dualAudio(), off, 1, false, 30*time.Second, defaultProfile)
+	label, build, _, err := buildDeliveryParts(a, s, media, "/x/movie.mkv", t.TempDir(), dualAudio(), off, 1, false, 30*time.Second, defaultProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestBuildDeliveryAudioTrack(t *testing.T) {
 
 	s = &fakeServer{}
 	media = &engine.Media{}
-	_, build, _, err = a.buildDelivery(s, media, "/x/movie.mkv", t.TempDir(), dualAudio(), off, 0, false, 0, defaultProfile)
+	_, build, _, err = buildDeliveryParts(a, s, media, "/x/movie.mkv", t.TempDir(), dualAudio(), off, 0, false, 0, defaultProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestBuildDeliveryBurnCarriesAudioTrack(t *testing.T) {
 	info := dualAudio()
 	info.Subtitles = []probe.SubTrack{{SubIndex: 0, Codec: "hdmv_pgs_subtitle", Kind: probe.SubBitmap}}
 	s := &fakeServer{}
-	_, build, _, err := a.buildDelivery(s, &engine.Media{}, "/x/movie.mkv", t.TempDir(), info, SubtitleOptions{TrackIndex: 0}, 1, false, 0, defaultProfile)
+	_, build, _, err := buildDeliveryParts(a, s, &engine.Media{}, "/x/movie.mkv", t.TempDir(), info, SubtitleOptions{TrackIndex: 0}, 1, false, 0, defaultProfile)
 	if err != nil || build == nil {
 		t.Fatalf("burn: build=%v err=%v", build != nil, err)
 	}

@@ -447,7 +447,8 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 	// not the raw --sub flag. It is silent, so Start reports the outcome itself.
 	subOpts := req.Subtitle
 	subOpts.Sidecar = prep.Sidecar
-	label, build, resoft, err := a.buildDelivery(srv, &media, abs, tmpDir, prep.Info, subOpts, prep.Audio, req.ForceTranscode, startOffset, prof)
+	d, err := a.buildDelivery(srv, &media, abs, tmpDir, prep.Info, subOpts, prep.Audio, req.ForceTranscode, startOffset, prof, Fallback{})
+	label, build, resoft := d.label, d.build, d.resoft
 	if err != nil {
 		_ = sess.Close()
 		_ = srv.Shutdown(context.Background())
@@ -565,18 +566,35 @@ func applyTranscode(srv MediaServer, media *engine.Media, build func(time.Durati
 	media.Seekable = false
 }
 
+// delivery is what buildDelivery set the server and media up to stream.
+type delivery struct {
+	label  string                       // UI label ("transcode", "soft: …", "" for plain direct play)
+	build  func(time.Duration) []string // ffmpeg args for a transcode at an offset; nil = direct play
+	resoft softSubFn                    // re-cut soft subs after a seek-restart; nil when none
+
+	// audioSig / videoSig are the signatures of the streams the device receives
+	// (transcode.DeliveredSigs), the ones a decode failure can be blamed on. ""
+	// when the stream is already in its safest form, or the delivery is one the
+	// fallback ladder does not handle (burn-in, mux-soft).
+	audioSig, videoSig string
+
+	// refusedAudio / refusedVideo name the learned refusal that changed how
+	// that stream is sent, for the notice ("" when none did).
+	refusedAudio, refusedVideo string
+}
+
 // buildDelivery resets the server+media to a direct-play baseline, then applies
-// the chosen subtitle strategy and the codec/audio-track fallback, returning a UI
-// label and (for transcode modes) the ffmpeg arg builder. audio is the a:N stream
-// the cast carries. ss is the absolute
+// the chosen subtitle strategy and the codec/audio-track fallback, returning
+// what it set up. audio is the a:N stream the cast carries. ss is the absolute
 // offset a transcode stream should start at (0 for a fresh cast; the resume/seek
-// position otherwise). It performs no TV I/O and never emits, so it is safe to
-// call during a live switch without corrupting the TUI. It is idempotent across
-// mode flips: each call re-establishes the baseline before applying.
+// position otherwise). fb forces safe streams for a decode-failure retry. It
+// performs no TV I/O and never emits, so it is safe to call during a live switch
+// without corrupting the TUI. It is idempotent across mode flips: each call
+// re-establishes the baseline before applying.
 func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir string,
 	info *probe.MediaInfo, sub SubtitleOptions, audio int, forceTranscode bool, ss time.Duration,
-	prof engine.Profile,
-) (label string, build func(time.Duration) []string, resoft softSubFn, err error) {
+	prof engine.Profile, fb Fallback,
+) (delivery, error) {
 
 	// Baseline: direct-play the original file, no subs.
 	srv.SetDirectPlay(abs, mimeForExt(abs))
@@ -589,22 +607,24 @@ func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir st
 		MuxSoftTry: sub.MuxSoft, TrackIndex: sub.TrackIndex,
 	})
 	if derr != nil {
-		return "", nil, nil, derr
+		return delivery{}, derr
 	}
 
 	// The codec/container plan has to be known *before* the subtitles are
 	// prepared: a transcoded (or remuxed) stream is rebased to start at 0, so
 	// soft cue times must be rebased by the same ss to stay in step (direct-play
 	// keeps the file's own absolute timeline, so it stays at 0).
-	plan := codecPlan(info, prof, forceTranscode, audio)
+	plan := codecPlan(info, prof, forceTranscode, audio, fb)
 	subOffset := time.Duration(0)
 	if plan.Kind != TranscodeNone {
 		subOffset = ss
 	}
 
-	label, build, resoft, err = applySubtitles(srv, media, abs, tmpDir, dec, audio, ss, subOffset)
+	var d delivery
+	var err error
+	d.label, d.build, d.resoft, err = applySubtitles(srv, media, abs, tmpDir, dec, audio, ss, subOffset)
 	if err != nil {
-		return "", nil, nil, err
+		return delivery{}, err
 	}
 
 	// Codec/container/audio-track fallback: only when subs didn't already force a
@@ -612,20 +632,27 @@ func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir st
 	// needs no audio-track remux (a container remux still applies).
 	needed := plan.Kind == TranscodeCodec || plan.Remux ||
 		(plan.Kind == TranscodeRemux && dec.Kind != subs.MuxSoft)
-	if build == nil && needed {
-		tplan := plan.plan()
-		build = func(s time.Duration) []string { return transcode.Args(abs, s, prof, tplan, audio) }
-		if label == "" {
+	tplan := plan.plan()
+	if d.build == nil && needed {
+		d.build = func(s time.Duration) []string { return transcode.Args(abs, s, prof, tplan, audio) }
+		if d.label == "" {
 			switch {
 			case plan.Kind == TranscodeCodec:
-				label = "transcode"
+				d.label = "transcode"
 			case plan.Remux:
-				label = "remux"
+				d.label = "remux"
 			}
 		}
-		applyTranscode(srv, media, build, ss)
+		applyTranscode(srv, media, d.build, ss)
 	}
-	return label, build, resoft, nil
+	// Burn-in already sends the safest streams there are (h264 + stereo AAC),
+	// and mux-soft is experimental: neither has anything to blame or fall back on.
+	if dec.Kind == subs.Burn || dec.Kind == subs.MuxSoft {
+		return d, nil
+	}
+	d.audioSig, d.videoSig = transcode.DeliveredSigs(info, prof, tplan, audio)
+	d.refusedAudio, d.refusedVideo = plan.RefusedAudio, plan.RefusedVideo
+	return d, nil
 }
 
 // softSubFn re-prepares the soft subtitle for a transcode segment starting at ss
@@ -924,11 +951,12 @@ func (c *Cast) restartWith(ctx context.Context, change func(sub *SubtitleOptions
 	}
 	change(&sub, &audio)
 
-	label, build, resoft, err := c.app.buildDelivery(c.srv, &c.media, c.abs, c.tmpDir,
-		c.info, sub, audio, c.forceTranscode, pos, c.profile) // ss=pos => transcode starts at pos in one shot
+	d, err := c.app.buildDelivery(c.srv, &c.media, c.abs, c.tmpDir,
+		c.info, sub, audio, c.forceTranscode, pos, c.profile, Fallback{}) // ss=pos => transcode starts at pos in one shot
 	if err != nil {
 		return err
 	}
+	label, build, resoft := d.label, d.build, d.resoft
 
 	// Direct-play resume on an engine with load-time offsets: bake the position
 	// into the Load instead of seeking afterward.
