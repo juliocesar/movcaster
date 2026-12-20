@@ -1,11 +1,14 @@
 package core
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/juliocesar/movcaster/internal/config"
 	"github.com/juliocesar/movcaster/internal/engine"
 	"github.com/juliocesar/movcaster/internal/probe"
 )
@@ -147,5 +150,244 @@ func TestBuildDeliveryNamesRefusal(t *testing.T) {
 	}
 	if d.refusedAudio != clayAudio || d.audioSig != "" {
 		t.Errorf("refusedAudio = %q audioSig = %q", d.refusedAudio, d.audioSig)
+	}
+}
+
+// scriptedSession is a device whose reaction to each Load is scripted: the
+// state Status reports after the n-th Load (0-based) is react(n).
+type scriptedSession struct {
+	fakeSession
+	mu    sync.Mutex
+	loads []engine.Media
+	react func(n int) engine.State
+}
+
+func (s *scriptedSession) Load(_ context.Context, m engine.Media) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loads = append(s.loads, m)
+	return nil
+}
+func (s *scriptedSession) Play(context.Context) error { return nil }
+func (s *scriptedSession) Status(context.Context) (engine.State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.loads) == 0 {
+		return engine.State{Player: engine.StateIdle}, nil
+	}
+	return s.react(len(s.loads) - 1), nil
+}
+func (s *scriptedSession) loadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.loads)
+}
+
+func failed(kind engine.FailureKind) engine.State {
+	return engine.State{Player: engine.StateFailed, Failure: kind}
+}
+
+var playing = engine.State{Player: engine.StatePlaying}
+
+// fastTrials is trial timing for tests.
+var fastTrials = trialTiming{pass: 40 * time.Millisecond, window: 5 * time.Second,
+	poll: 2 * time.Millisecond, causeWait: 20 * time.Millisecond}
+
+// trialCast is a live Clayface cast on the TCL: direct play, first delivery
+// loaded, its trial being watched.
+func trialCast(t *testing.T, sess engine.Session, store *lockedStore) (*Cast, *fakeServer) {
+	t.Helper()
+	srv := &fakeServer{}
+	a := New(Options{Store: store, Now: func() time.Time { return t0 }})
+	prof := tclProfile()
+	media := engine.Media{}
+	d, err := a.buildDelivery(srv, &media, "/x/clayface.mkv", t.TempDir(), clayfaceInfo(),
+		SubtitleOptions{TrackIndex: -1}, 0, false, 0, prof, Fallback{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	c := &Cast{
+		sess: sess, srv: srv, app: a, abs: "/x/clayface.mkv", info: clayfaceInfo(), profile: prof,
+		media: media, buildArgs: d.build, cur: d, live: live, liveCancel: cancel,
+		deviceKey: tvKey, trialTiming: fastTrials, subOpts: SubtitleOptions{TrackIndex: -1}, knownDuration: 2 * time.Hour,
+	}
+	if err := sess.Load(context.Background(), media); err != nil {
+		t.Fatal(err)
+	}
+	go c.watchTrial(0, 0)
+	return c, srv
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// lockedStore is a Store safe for the trial watcher's goroutine.
+type lockedStore struct {
+	mu    sync.Mutex
+	cfg   config.Config
+	saves int
+}
+
+func (s *lockedStore) Load() config.Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg
+}
+func (s *lockedStore) Save(c config.Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg, s.saves = c, s.saves+1
+	return nil
+}
+func (s *lockedStore) saveCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saves
+}
+
+func savedRefusals(store *lockedStore) []config.Refusal {
+	return store.Load().LearnedRefusals[tvKey]
+}
+
+// The Clayface case: the TV fails to decode the direct-played 5.1 AAC, the
+// stereo retry plays, and the refusal is stored for 14 days.
+func TestDecodeFailureFallsBackToStereo(t *testing.T) {
+	sess := &scriptedSession{react: func(n int) engine.State {
+		if n == 0 {
+			return failed(engine.FailureDecode)
+		}
+		return playing
+	}}
+	store := &lockedStore{}
+	c, srv := trialCast(t, sess, store)
+
+	waitFor(t, "the refusal to be learned", func() bool { return len(savedRefusals(store)) > 0 })
+	if n := sess.loadCount(); n != 2 {
+		t.Fatalf("loads = %d, want the original and one retry", n)
+	}
+	args := strings.Join(srv.transcodeArgs[len(srv.transcodeArgs)-1], " ")
+	if !strings.Contains(args, "-ac 2") || !strings.Contains(args, "-c:v copy") {
+		t.Errorf("retry args = %s, want stereo audio and copied video", args)
+	}
+	rs := savedRefusals(store)
+	if len(rs) != 1 || rs[0].Sig != clayAudio || !rs[0].Until.Equal(t0.Add(refusalTTL)) {
+		t.Fatalf("refusals = %+v", rs)
+	}
+	c.mu.Lock()
+	_, ok := c.profile.Refused[clayAudio]
+	c.mu.Unlock()
+	if !ok {
+		t.Error("the live profile should carry the refusal for later rebuilds")
+	}
+	text, warn := c.Notice()
+	if !warn || !strings.Contains(text, "Playing with stereo audio") || !strings.Contains(text, "aac 5.1") || !strings.Contains(text, "Jan 3") {
+		t.Errorf("notice = %q (warn %v)", text, warn)
+	}
+	if c.failed.Load() {
+		t.Error("a cast that recovered is not failed")
+	}
+}
+
+// Audio was not it: the video retry plays, and only the video is blamed.
+func TestDecodeFailureFallsBackToVideo(t *testing.T) {
+	sess := &scriptedSession{react: func(n int) engine.State {
+		if n < 2 {
+			return failed(engine.FailureDecode)
+		}
+		return playing
+	}}
+	store := &lockedStore{}
+	trialCast(t, sess, store)
+	waitFor(t, "the refusal to be learned", func() bool { return len(savedRefusals(store)) > 0 })
+	if rs := savedRefusals(store); len(rs) != 1 || rs[0].Sig != clayVideo {
+		t.Fatalf("refusals = %+v, want only the video", rs)
+	}
+}
+
+// Nothing plays: every step is tried once, nothing is learned, and the cast
+// says it failed.
+func TestDecodeFailureGivesUp(t *testing.T) {
+	sess := &scriptedSession{react: func(int) engine.State { return failed(engine.FailureDecode) }}
+	store := &lockedStore{}
+	c, _ := trialCast(t, sess, store)
+	waitFor(t, "the cast to give up", c.failed.Load)
+	if n := sess.loadCount(); n != 4 {
+		t.Fatalf("loads = %d, want the original and three retries", n)
+	}
+	if store.saveCount() != 0 {
+		t.Fatalf("nothing should be learned: %+v", store.Load())
+	}
+	if text, warn := c.Notice(); !warn || !strings.Contains(text, "even converted") {
+		t.Errorf("notice = %q", text)
+	}
+	if err := c.Seek(context.Background(), time.Minute); err != errUnplayable {
+		t.Errorf("seek on a failed cast = %v", err)
+	}
+}
+
+// A failure that is not about decoding (network, ...) is reported, not retried.
+func TestOtherFailureIsNotRetried(t *testing.T) {
+	sess := &scriptedSession{react: func(int) engine.State { return failed(engine.FailureOther) }}
+	c, _ := trialCast(t, sess, &lockedStore{})
+	waitFor(t, "the cast to give up", c.failed.Load)
+	if n := sess.loadCount(); n != 1 {
+		t.Fatalf("loads = %d, want no retry", n)
+	}
+	if text, _ := c.Notice(); !strings.Contains(text, "playback error") {
+		t.Errorf("notice = %q", text)
+	}
+}
+
+// A failure whose cause arrives late is retried once the cause is known.
+func TestUnknownFailureWaitsForItsCause(t *testing.T) {
+	start := time.Now()
+	sess := &scriptedSession{react: func(n int) engine.State {
+		if n == 0 {
+			if time.Since(start) < 10*time.Millisecond {
+				return failed(engine.FailureUnknown)
+			}
+			return failed(engine.FailureDecode)
+		}
+		return playing
+	}}
+	store := &lockedStore{}
+	trialCast(t, sess, store)
+	waitFor(t, "the refusal to be learned", func() bool { return len(savedRefusals(store)) > 0 })
+}
+
+// A delivery that plays is left alone: no retry, nothing learned.
+func TestPlayingDeliveryPassesQuietly(t *testing.T) {
+	sess := &scriptedSession{react: func(int) engine.State { return playing }}
+	store := &lockedStore{}
+	c, _ := trialCast(t, sess, store)
+	time.Sleep(150 * time.Millisecond)
+	if sess.loadCount() != 1 || store.saveCount() != 0 || c.failed.Load() {
+		t.Fatalf("loads %d saved %d failed %v", sess.loadCount(), store.saveCount(), c.failed.Load())
+	}
+	if text, _ := c.Notice(); text != "" {
+		t.Errorf("notice = %q", text)
+	}
+}
+
+func TestRefusalNotice(t *testing.T) {
+	prof := tclProfile()
+	prof.Refused = map[string]time.Time{clayAudio: t0.Add(refusalTTL)}
+	got := refusalNotice(delivery{refusedAudio: clayAudio}, prof)
+	if got != "Audio converted: this TV refused aac 5.1 (retesting after Jan 3)" {
+		t.Errorf("notice = %q", got)
+	}
+	if refusalNotice(delivery{}, prof) != "" {
+		t.Error("no refusal, no notice")
 	}
 }

@@ -83,6 +83,24 @@ type Cast struct {
 	startCancel context.CancelFunc
 	startDone   chan struct{}
 
+	// Decode-failure recovery (see fallback.go). Every new delivery gets a trial:
+	// watchTrial watches it until it has played a while, and runs the fallback
+	// ladder when the device fails to decode it. gen identifies the live
+	// delivery (a newer one ends an older trial); live is the cast-lifetime
+	// context the watcher runs under (nil in tests that build a Cast by hand,
+	// which then gets no watcher). All but the atomics are guarded by mu.
+	live        context.Context
+	liveCancel  context.CancelFunc
+	deviceKey   string   // "engine:host", where learned refusals are stored
+	cur         delivery // the live delivery
+	gen         int
+	ladder      *ladder // retries in progress for a failed delivery, nil when none
+	notice      string  // what the UI should say about the delivery, "" for nothing
+	noticeWarn  bool    // notice is about a failure or a retry (else informational)
+	recovering  atomic.Bool
+	failed      atomic.Bool // the device could not play this file, retries exhausted
+	trialTiming trialTiming // zero = defaultTrialTiming (tests shrink it)
+
 	// teardown
 	closeOnce    sync.Once
 	tmpDir       string
@@ -141,7 +159,7 @@ func (c *Cast) Stop(ctx context.Context) error {
 // answers StateBuffering without hitting the TV, so the TUI's polling can't
 // contend with the in-flight start handshake.
 func (c *Cast) PlayerState(ctx context.Context) (engine.PlayerState, error) {
-	if c.starting.Load() {
+	if c.starting.Load() || c.recovering.Load() {
 		return engine.StateBuffering, nil
 	}
 	st, err := c.status(ctx)
@@ -188,6 +206,12 @@ func (c *Cast) Position(ctx context.Context) (pos, dur time.Duration, err error)
 	// handshake); report 0 against the known duration so the TUI can draw its bar.
 	if c.starting.Load() {
 		return 0, c.knownDuration, nil
+	}
+	if c.recovering.Load() {
+		c.mu.Lock()
+		pos := c.lastPos
+		c.mu.Unlock()
+		return pos, c.knownDuration, nil
 	}
 	st, err := c.status(ctx)
 	if err != nil {
@@ -252,8 +276,11 @@ type Status struct {
 func (c *Cast) Seek(ctx context.Context, pos time.Duration) error {
 	// Ignore seeks issued before playback has actually started; the position is
 	// still 0 and a seek would collide with the start handshake.
-	if c.starting.Load() {
+	if c.starting.Load() || c.recovering.Load() {
 		return nil
+	}
+	if c.failed.Load() {
+		return errUnplayable
 	}
 	build := c.currentBuild()
 	if build == nil {
@@ -318,6 +345,9 @@ func (c *Cast) Close(ctx context.Context) error {
 		// server down, so its background SOAP isn't still talking to the TV.
 		if c.startCancel != nil {
 			c.startCancel()
+		}
+		if c.liveCancel != nil {
+			c.liveCancel()
 		}
 		if c.startDone != nil {
 			select {
@@ -496,7 +526,12 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 	}
 
 	choices := buildSubChoices(prep.Info, prep.Sidecar)
+	live, liveCancel := context.WithCancel(context.Background())
 	c := &Cast{
+		live:          live,
+		liveCancel:    liveCancel,
+		deviceKey:     profileKey(dev),
+		cur:           d,
 		sess:          sess,
 		srv:           srv,
 		media:         media,
@@ -528,6 +563,8 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 	if build != nil {
 		c.ssOffset = startOffset // transcode stream starts at this absolute offset
 	}
+	c.lastPos = startOffset
+	c.notice, c.noticeWarn = refusalNotice(d, prof), false
 
 	// Finish playback startup in the background: Play (which the engine may block
 	// on while the device buffers), then, when the engine could not honor
@@ -552,6 +589,8 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 		if build == nil && startOffset > 0 && !prof.HonorsStartAt {
 			_ = sess.Seek(startCtx, startOffset)
 		}
+		// The trial starts once playback has (watchTrial waits out starting).
+		go c.watchTrial(0, startOffset)
 	}()
 
 	return c, prep, nil
@@ -937,7 +976,8 @@ func (c *Cast) SetAudio(ctx context.Context, idx int) error {
 // track, as edited by change, and re-points the TV at it from the current
 // position. commit (optional) runs under c.mu alongside the state update. It is
 // serialized against seek-restarts via seekMu, since both mutate the server/media
-// and buildArgs.
+// and buildArgs. The new delivery gets its own trial, so retries in progress for
+// the old one end here.
 func (c *Cast) restartWith(ctx context.Context, change func(sub *SubtitleOptions, audio *int), commit func()) error {
 	c.seekMu.Lock()
 	defer c.seekMu.Unlock()
@@ -945,22 +985,38 @@ func (c *Cast) restartWith(ctx context.Context, change func(sub *SubtitleOptions
 	// Resume where we are now. lastPos is the most recent observed absolute position.
 	c.mu.Lock()
 	pos, sub, audio := c.lastPos, c.subOpts, c.audio
+	c.ladder = nil
 	c.mu.Unlock()
 	if pos < 0 {
 		pos = 0
 	}
 	change(&sub, &audio)
-
-	d, err := c.app.buildDelivery(c.srv, &c.media, c.abs, c.tmpDir,
-		c.info, sub, audio, c.forceTranscode, pos, c.profile, Fallback{}) // ss=pos => transcode starts at pos in one shot
+	gen, err := c.restartAt(ctx, pos, sub, audio, Fallback{}, commit)
 	if err != nil {
 		return err
 	}
-	label, build, resoft := d.label, d.build, d.resoft
+	c.failed.Store(false)
+	go c.watchTrial(gen, pos)
+	return nil
+}
+
+// restartAt builds the delivery for sub, audio and fb at pos, makes it the live
+// one, and re-points the TV at it. It returns the new delivery's generation.
+// The caller holds seekMu.
+func (c *Cast) restartAt(ctx context.Context, pos time.Duration, sub SubtitleOptions, audio int, fb Fallback, commit func()) (int, error) {
+	c.mu.Lock()
+	prof := c.profile
+	c.mu.Unlock()
+	d, err := c.app.buildDelivery(c.srv, &c.media, c.abs, c.tmpDir,
+		c.info, sub, audio, c.forceTranscode, pos, prof, fb) // ss=pos => transcode starts at pos in one shot
+	if err != nil {
+		return 0, err
+	}
+	build := d.build
 
 	// Direct-play resume on an engine with load-time offsets: bake the position
 	// into the Load instead of seeking afterward.
-	if build == nil && pos > 0 && c.profile.HonorsStartAt {
+	if build == nil && pos > 0 && prof.HonorsStartAt {
 		c.media.StartAt = pos
 	}
 
@@ -968,15 +1024,22 @@ func (c *Cast) restartWith(ctx context.Context, change func(sub *SubtitleOptions
 	// if the handshake below fails, later seeks must still match what is streamed.
 	c.mu.Lock()
 	c.buildArgs = build
-	c.resoft = resoft
+	c.resoft = d.resoft
 	if build != nil {
 		c.ssOffset = pos
 	} else {
 		c.ssOffset = 0
 	}
-	c.subInfo = label
+	c.subInfo = d.label
 	c.subOpts = sub
 	c.audio = audio
+	c.cur = d
+	c.gen++
+	gen := c.gen
+	c.lastPos = pos
+	if fb == (Fallback{}) {
+		c.notice, c.noticeWarn = refusalNotice(d, prof), false
+	}
 	if commit != nil {
 		commit()
 	}
@@ -986,16 +1049,16 @@ func (c *Cast) restartWith(ctx context.Context, change func(sub *SubtitleOptions
 	// waits and retries inside Load/Play (and accepts a rejected Play when the TV
 	// is playing anyway).
 	if err := c.sess.Load(ctx, c.media); err != nil {
-		return err
+		return gen, err
 	}
 	if err := c.sess.Play(ctx); err != nil {
-		return err
+		return gen, err
 	}
 	// Direct-play resume without StartAt support: seek after Play (the engine
 	// retries a mid-transition rejection itself).
-	if build == nil && pos > 0 && !c.profile.HonorsStartAt {
+	if build == nil && pos > 0 && !prof.HonorsStartAt {
 		_ = c.sess.Seek(ctx, pos)
 	}
 	c.invalidateStatus()
-	return nil
+	return gen, nil
 }
