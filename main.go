@@ -294,6 +294,7 @@ func runInfo(app *core.App, req core.CastRequest) error {
 		return prep.DecideErr
 	}
 	fmt.Print(prep.DescribeProfile())
+	fmt.Print(prep.DescribeLearned())
 	fmt.Print(prep.DescribeStrategy())
 	fmt.Print(prep.DescribeAudio())
 	fmt.Print(prep.DescribeCodec())

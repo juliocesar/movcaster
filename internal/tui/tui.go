@@ -71,6 +71,14 @@ type AudioController interface {
 	AudioInfo() string
 }
 
+// NoticeController is the optional capability of telling the viewer something
+// about the delivery, implemented by *core.Cast: a decode failure and the retry
+// it triggered (warn), or a learned device limit changing what is sent. The
+// notice is polled with the position; "" shows nothing.
+type NoticeController interface {
+	Notice() (text string, warn bool)
+}
+
 // pickerKind is what the shared track picker is choosing.
 type pickerKind int
 
@@ -83,8 +91,10 @@ const seekDebounce = time.Second
 
 type tickMsg time.Time
 type posMsg struct {
-	pos, dur time.Duration
-	state    engine.PlayerState
+	pos, dur   time.Duration
+	state      engine.PlayerState
+	notice     string
+	noticeWarn bool
 }
 type volMsg int
 type errMsg struct{ err error }
@@ -116,6 +126,9 @@ type model struct {
 	device    string
 	subInfo   string
 	audioInfo string // live audio track label; "" for single-track files
+
+	notice     string // the controller's notice (NoticeController), "" for none
+	noticeWarn bool
 
 	pos, dur   time.Duration
 	state      engine.PlayerState
@@ -295,7 +308,11 @@ func (m model) pollCmd() tea.Cmd {
 			return errMsg{err}
 		}
 		state, _ := m.ctrl.PlayerState(ctx)
-		return posMsg{pos: pos, dur: dur, state: state}
+		msg := posMsg{pos: pos, dur: dur, state: state}
+		if nc, ok := m.ctrl.(NoticeController); ok {
+			msg.notice, msg.noticeWarn = nc.Notice()
+		}
+		return msg
 	}
 }
 
@@ -388,6 +405,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case posMsg:
 		m.dur, m.state = msg.dur, msg.state
+		m.notice, m.noticeWarn = msg.notice, msg.noticeWarn
 		if !m.seeking { // don't fight the user's pending target
 			m.pos = msg.pos
 		}
@@ -718,6 +736,7 @@ var (
 	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	stateStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
 	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	warnStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )
 
 func (m model) View() string {
@@ -784,6 +803,13 @@ func (m model) View() string {
 		audioHint + prevHint + "   n next   q quit")
 
 	out := fmt.Sprintf("\n %s\n %s\n\n %s\n %s\n", header, sub, bar, status)
+	if m.notice != "" {
+		style := dimStyle
+		if m.noticeWarn {
+			style = warnStyle
+		}
+		out += " " + style.Render(m.notice) + "\n"
+	}
 	if m.menuOpen {
 		out += "\n" + m.renderMenu()
 	}
@@ -906,6 +932,8 @@ func prettyState(s engine.PlayerState) string {
 		return "… BUFFERING"
 	case engine.StateIdle:
 		return "⏹ IDLE"
+	case engine.StateFailed:
+		return "✕ FAILED"
 	default:
 		return "…"
 	}

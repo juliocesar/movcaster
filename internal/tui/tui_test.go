@@ -9,7 +9,9 @@ import (
 
 	"github.com/charmbracelet/bubbles/progress"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/juliocesar/movcaster/internal/engine"
+	"github.com/muesli/termenv"
 )
 
 // fakeCtrl records Seek calls and satisfies Controller.
@@ -680,5 +682,66 @@ func TestHeaderShowsAudioOnlyWhenSet(t *testing.T) {
 	m.audioInfo = ""
 	if v := m.View(); strings.Contains(v, "audio:") || strings.Contains(v, "a audio") {
 		t.Fatalf("single-track view should not mention audio:\n%s", v)
+	}
+}
+
+// noticeCtrl is a controller with something to say about its delivery.
+type noticeCtrl struct {
+	fakeCtrl
+	text string
+	warn bool
+}
+
+func (n *noticeCtrl) Notice() (string, bool) { return n.text, n.warn }
+
+// The controller's notice is polled with the position and shown under the
+// status row; a retry in progress is a warning, a learned limit is not.
+func TestNoticeIsPolledAndShown(t *testing.T) {
+	// Without a terminal lipgloss renders no color, and both styles would look
+	// alike: force one so the style check means something.
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+	if warnStyle.Render("x") == dimStyle.Render("x") {
+		t.Fatal("warn and dim styles render alike")
+	}
+	c := &noticeCtrl{text: "The TV couldn't decode this file. Retrying with stereo audio…", warn: true}
+	m := model{ctrl: c, prog: newTestProgress()}
+	msg := m.pollCmd()().(posMsg)
+	if msg.notice != c.text || !msg.noticeWarn {
+		t.Fatalf("polled notice = %q warn %v", msg.notice, msg.noticeWarn)
+	}
+	mi, _ := m.Update(msg)
+	m = mi.(model)
+	if view := m.View(); !strings.Contains(view, "Retrying with stereo audio") {
+		t.Fatalf("view lacks the notice:\n%s", view)
+	}
+	if got := m.View(); !strings.Contains(got, warnStyle.Render(c.text)) {
+		t.Error("a retry notice should render as a warning")
+	}
+
+	c.text, c.warn = "Audio converted: this TV refused aac 5.1 (retesting after Jan 3)", false
+	mi, _ = m.Update(m.pollCmd()())
+	m = mi.(model)
+	if got := m.View(); !strings.Contains(got, dimStyle.Render(c.text)) {
+		t.Errorf("a learned-limit notice should render dim:\n%s", got)
+	}
+
+	// A plain controller has no notice line.
+	m = model{ctrl: &fakeCtrl{}, prog: newTestProgress()}
+	if msg := m.pollCmd()().(posMsg); msg.notice != "" {
+		t.Errorf("plain controller notice = %q", msg.notice)
+	}
+}
+
+// A failed cast is not an ended one: no auto-advance to the next episode.
+func TestFailedStateDoesNotEnd(t *testing.T) {
+	m := model{ctrl: &fakeCtrl{}, prog: newTestProgress(), everPlayed: true, maxProgress: 99 * time.Second}
+	mi, cmd := m.Update(posMsg{pos: 99 * time.Second, dur: 100 * time.Second, state: engine.StateFailed})
+	m = mi.(model)
+	if cmd != nil || m.quitting {
+		t.Fatalf("StateFailed ended the cast: outcome=%v", m.outcome)
+	}
+	if !strings.Contains(m.View(), "FAILED") {
+		t.Error("the state line should say FAILED")
 	}
 }

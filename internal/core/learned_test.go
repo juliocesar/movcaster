@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -65,5 +66,22 @@ func TestDeviceProfileCarriesRefusals(t *testing.T) {
 	clearRefusals(&cfg, tvKey)
 	if len(cfg.LearnedRefusals) != 0 {
 		t.Fatalf("clear left %v", cfg.LearnedRefusals)
+	}
+}
+
+// --info lists what the device was learned to refuse, and names the refusal as
+// the reason a stream is converted.
+func TestInfoDescribesRefusals(t *testing.T) {
+	prof := tclProfile()
+	prof.Refused = map[string]time.Time{clayAudio: t0.Add(refusalTTL)}
+	p := &Preparation{Info: clayfaceInfo(), Profile: prof, Codec: codecPlan(clayfaceInfo(), prof, false, 0, Fallback{})}
+	if got := p.DescribeLearned(); got != "  -> learned: this TV refused aac 5.1 (retesting after Jan 3)\n" {
+		t.Errorf("DescribeLearned = %q", got)
+	}
+	if got := p.DescribeCodec(); !strings.Contains(got, "audio aac (-> stereo, learned refusal)") {
+		t.Errorf("DescribeCodec = %q", got)
+	}
+	if (&Preparation{Profile: tclProfile()}).DescribeLearned() != "" {
+		t.Error("no refusals, no lines")
 	}
 }

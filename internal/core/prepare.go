@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -221,6 +222,22 @@ func (a *App) resolveSubtitle(mediaPath, explicit string) string {
 	return ""
 }
 
+// DescribeLearned renders a `--info` line per stream the device has been
+// learned to refuse, or "" when there are none.
+func (p *Preparation) DescribeLearned() string {
+	sigs := make([]string, 0, len(p.Profile.Refused))
+	for s := range p.Profile.Refused {
+		sigs = append(sigs, s)
+	}
+	sort.Strings(sigs)
+	var b strings.Builder
+	for _, s := range sigs {
+		fmt.Fprintf(&b, "  -> learned: this TV refused %s (retesting after %s)\n",
+			transcode.DescribeSig(s), p.Profile.Refused[s].Format("Jan 2"))
+	}
+	return b.String()
+}
+
 // DescribeStreams renders the stream block that `--info` prints (no strategy
 // line). It expects Info to be set (probe succeeded).
 func (p *Preparation) DescribeStreams() string {
@@ -288,14 +305,22 @@ func (p *Preparation) DescribeCodec() string {
 	case TranscodeCodec:
 		var what []string
 		if p.Codec.Video {
-			what = append(what, "video "+p.Info.VideoCodec)
+			v := "video " + p.Info.VideoCodec
+			if p.Codec.RefusedVideo != "" {
+				v += " (learned refusal)"
+			}
+			what = append(what, v)
 		}
 		if p.Codec.Audio {
 			codec := p.Info.AudioCodec
 			if p.Codec.AudioTrack < len(p.Info.Audio) {
 				codec = p.Info.Audio[p.Codec.AudioTrack].Codec
 			}
-			what = append(what, fmt.Sprintf("audio %s (-> %s)", codec, channelLayout(p.Codec.AudioChannels)))
+			how := channelLayout(p.Codec.AudioChannels)
+			if p.Codec.RefusedAudio != "" {
+				how += ", learned refusal"
+			}
+			what = append(what, fmt.Sprintf("audio %s (-> %s)", codec, how))
 		}
 		if p.Codec.Remux {
 			what = append(what, "container "+p.Info.Container)
