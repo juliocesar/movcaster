@@ -521,7 +521,7 @@ func TestApplySubtitlesBurn(t *testing.T) {
 	track := probe.SubTrack{SubIndex: 1, Codec: "hdmv_pgs_subtitle", Kind: probe.SubBitmap}
 	dec := subs.Decision{Kind: subs.Burn, Track: &track}
 
-	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), dec, 0, 0, 0)
+	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), dec, 0, 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestApplySubtitlesSidecar(t *testing.T) {
 	media := &engine.Media{}
 	dec := subs.Decision{Kind: subs.SoftSidecar, Format: engine.SubFormatSRT, SidecarPath: "/x/movie.srt"}
 
-	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), dec, 0, 0, 0)
+	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), dec, 0, 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestApplySubtitlesSidecar(t *testing.T) {
 func TestApplySubtitlesNone(t *testing.T) {
 	s := &fakeServer{}
 	media := &engine.Media{Seekable: true}
-	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), subs.Decision{Kind: subs.None}, 0, 0, 0)
+	label, build, _, err := applySubtitles(s, media, "/x/movie.mkv", t.TempDir(), subs.Decision{Kind: subs.None}, 0, 0, 0, 0)
 	if err != nil || label != "" || build != nil {
 		t.Fatalf("None: label=%q build!=nil=%v err=%v", label, build != nil, err)
 	}
@@ -734,6 +734,70 @@ func TestSetSubtitleTranscodeChoice(t *testing.T) {
 	}
 	if len(s.transcodeArgs) != 1 {
 		t.Fatalf("expected one SetTranscode, got %d", len(s.transcodeArgs))
+	}
+}
+
+// A sync delay re-cuts the soft subtitle with shifted cues and restarts at the
+// current position, keeping the track; picking a track afterwards resets it.
+func TestSetSubtitleDelay(t *testing.T) {
+	sidecar := filepath.Join(t.TempDir(), "movie.srt")
+	if err := os.WriteFile(sidecar, []byte("1\n00:02:00,000 --> 00:02:02,000\nhi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess := &fakeSession{}
+	s := &fakeServer{}
+	choices := buildSubChoices(nil, sidecar) // [sidecar, off]
+	c := &Cast{
+		sess: sess, srv: s, app: New(Options{}), abs: "/x/movie.mkv", profile: defaultProfile,
+		tmpDir: t.TempDir(), subChoices: choices, subOpts: choices[0].opts, activeSub: 0,
+		lastPos: 50 * time.Second,
+		resoft:  func(context.Context, time.Duration, *engine.Media) error { return nil },
+	}
+	if !c.CanShiftSubtitles() {
+		t.Fatal("a soft sidecar must be shiftable")
+	}
+
+	if err := c.SetSubtitleDelay(context.Background(), 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Load", "Play", "Seek"}
+	if strings.Join(sess.calls, ",") != strings.Join(want, ",") {
+		t.Fatalf("calls = %v, want %v", sess.calls, want)
+	}
+	if sess.seekedTo != 50*time.Second {
+		t.Fatalf("resumed at %v, want 50s", sess.seekedTo)
+	}
+	if c.SubtitleDelay() != 250*time.Millisecond {
+		t.Fatalf("SubtitleDelay = %v, want 250ms", c.SubtitleDelay())
+	}
+	if c.activeSub != 0 || c.subInfo != "soft: movie.srt (+0.25s)" {
+		t.Fatalf("activeSub=%d subInfo=%q", c.activeSub, c.subInfo)
+	}
+	if s.subPath == sidecar {
+		t.Error("a delayed sidecar must be served re-cut, not as-is")
+	}
+
+	// Picking a track (here the same sidecar again) starts from its own timing.
+	if err := c.SetSubtitle(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if c.SubtitleDelay() != 0 || c.subInfo != "soft: movie.srt" {
+		t.Fatalf("after a track pick: delay=%v subInfo=%q, want 0 and no suffix", c.SubtitleDelay(), c.subInfo)
+	}
+}
+
+// Burned-in (or no) subtitles take no delay: the call fails without touching the TV.
+func TestSetSubtitleDelayNeedsSoftSubs(t *testing.T) {
+	sess := &fakeSession{}
+	c := &Cast{sess: sess, srv: &fakeServer{}, app: New(Options{}), profile: defaultProfile}
+	if c.CanShiftSubtitles() {
+		t.Fatal("no soft delivery must not be shiftable")
+	}
+	if err := c.SetSubtitleDelay(context.Background(), time.Second); err == nil {
+		t.Fatal("expected an error without soft subtitles")
+	}
+	if len(sess.calls) != 0 {
+		t.Fatalf("calls = %v, want none", sess.calls)
 	}
 }
 

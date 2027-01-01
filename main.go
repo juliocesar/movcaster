@@ -322,6 +322,14 @@ func runProbeDevice(app *core.App, target, engine string) error {
 	return nil
 }
 
+// The TUI finds the live Cast's optional capabilities by type assertion, so a
+// method signature drifting would silently hide a picker; pin them here.
+var (
+	_ tui.SubtitleController     = (*core.Cast)(nil)
+	_ tui.AudioController        = (*core.Cast)(nil)
+	_ tui.SubtitleSyncController = (*core.Cast)(nil)
+)
+
 // runCast casts seq's current item and, when it ends (or the user presses "n"
 // or "p"), steps through seq until it is exhausted or the user quits. autoNext
 // gates only the automatic on-end advance; an explicit "n" always advances if

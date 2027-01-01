@@ -230,6 +230,11 @@ before (event reporting).
   (`transcode.Needs(mi, prof, a)`: an E-AC-3 a:1 copies on webOS but re-encodes
   on Cast) and is threaded through `buildDelivery` → `applySubtitles`
   (burn/mux-soft) and `transcode.Args`.
+- Subtitle sync: `SubtitleOptions.Delay` (positive = later) reaches the soft
+  closures in `applySubtitles` (label suffix `(+0.25s)`), so it survives seeks
+  and audio switches; picking a track resets it. `CanShiftSubtitles` (live
+  delivery is soft: `resoft != nil`), `SubtitleDelay`, `SetSubtitleDelay` (a
+  `restartWith`: neither engine can move cues in place).
 - Live switching: `SubtitleChoices/ActiveSubtitle/SetSubtitle` and
   `AudioChoices/ActiveAudio/AudioInfo/SetAudio` share `restartWith`, which
   rebuilds delivery from the live `subOpts` + `audio` (each switch keeps the
@@ -327,9 +332,12 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   profile's format (Burn when no soft path); bitmap→Burn (MuxSoft behind
   `--mux-soft`). `selectTrack` prefers text, skips Forced when a non-forced
   peer exists.
-- `ExtractText(..., format)` / `ShiftText(..., format)` — emit SRT
-  (`-c:s subrip -f srt`) or WebVTT (`-c:s webvtt -f webvtt`); ffmpeg does the
-  conversion (timestamp separators, WEBVTT header), never hand-rolled.
+- `ExtractText(..., ss, delay, ..., format)` / `ShiftText(..., ss, delay, ...,
+  format)` — emit SRT (`-c:s subrip -f srt`) or WebVTT (`-c:s webvtt -f
+  webvtt`); ffmpeg does the conversion (timestamp separators, WEBVTT header),
+  never hand-rolled. Both re-time through `timingArgs`: `-itsoffset <delay-ss>`
+  plus an output `-ss 0` when that is negative (drops cues before 0); never an
+  input `-ss` (see gotchas).
   `noCues`: an empty SRT is zero bytes but a cue-less VTT still has its header,
   so VTT is sniffed for `-->`. `NoCuesAfterOffset` = "no soft subs for this
   segment", not a failure. ShiftText also converts an ss=0 sidecar whose
@@ -370,6 +378,13 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
 - Track picker: one overlay shared by subtitles (`s`) and audio (`a`, via the
   optional `AudioController`; opens only with 2+ tracks), keyed by `menuKind`.
   `switchDoneMsg` ends either switch and refreshes both header labels.
+- Subtitle sync: with the subtitle picker open, `←/→` (`h/l`) move `subDelay`
+  0.25s via the optional `SubtitleSyncController` (only while
+  `CanShiftSubtitles`), debounced like seeks (`delayFireMsg` + gen), one
+  `SetSubtitleDelay` per burst. `switchDoneMsg` re-reads the live delay.
+  Enter on the synced track only closes the picker (re-picking would reset the
+  delay); on another track it drops a delay not yet applied.
+  `main` pins `*core.Cast` to every optional TUI interface at compile time.
 - `n`/`p` stop and end with `OutcomeNext`/`OutcomePrev`; `p` is a no-op (and
   unhinted) unless `Options.HasPrev`. Play/pause is `space` only.
 - Scrub momentum (`scrub.go`): no key-up events in a terminal, so a hold is
@@ -410,6 +425,10 @@ Engine-neutral:
   the TV's seek bar races.
 - **Transcode/remux streams are NOT byte-seekable** → seeking = kill+relaunch
   ffmpeg at `-ss` (seek-restart). Direct-play keeps native range seeking.
+- **Never rebase subtitles with an input `-ss`** — ffmpeg seeks the demuxer to
+  a video keyframe, keeps the cue before ss, then shifts the output so its first
+  cue lands at 0 (cues 1/10/20s with `-ss 5` → 0/9/19, not 5/15). `timingArgs`
+  uses `-itsoffset` + output `-ss 0`; `TestRetimingAgainstFFmpeg` guards it.
 - **A transcoded stream is rebased to 0, so soft cue times must be rebased too**
   (`buildDelivery` computes the codec plan before subtitles; `resoft` re-cuts on
   every seek-restart; `/subs` gets a fresh `?t=` so the TV re-fetches).

@@ -155,6 +155,13 @@ The picker opens on the track that's currently active and scrolls, which matters
 for releases that ship dozens of languages: `↑/↓` move a row, `pgup/pgdn` a
 screenful, `g`/`G` jump to the top and bottom, `enter` applies, `esc` cancels.
 
+Subtitles out of sync? With the picker open, `←` shows them 0.25s earlier and
+`→` 0.25s later. The picker header shows the running total, and a second after
+your last press movcaster re-points the TV at the re-timed subtitles (a brief
+rebuffer, like a track switch). This works on soft subtitles (text tracks and
+sidecar files), not burned-in ones. The delay sticks through seeks and resets
+when you pick another track. `enter` or `esc` just closes the picker and keeps it.
+
 Press `a` for the same picker over the audio tracks (only when the file has more
 than one). English is picked by default when there is an English track. Given
 the raw file, the TV picks a track by itself, so files with several audio tracks

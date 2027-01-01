@@ -21,6 +21,30 @@ func codecAndMuxer(format engine.SubFormat) (codec, muxer string) {
 	return "subrip", "srt"
 }
 
+// timingArgs is the input half of every soft-subtitle re-timing: it moves each
+// cue by delay-ss (rebase onto a stream that starts at ss, plus the user's sync
+// delay; positive delay = later) and, when that shift is negative, drops the cues
+// that would now start before 0.
+//
+// Never input-seek (-ss before -i) a subtitle extraction to rebase it. ffmpeg
+// (verified on 7.1.1) seeks the demuxer to a video keyframe, keeps the cue
+// before ss, then shifts the output so its first cue lands at 0: cues at
+// 1s/10s/20s with -ss 5 come out at 0/9/19 instead of 5/15, so soft subs drift a
+// few seconds after every seek-restart. -itsoffset shifts exactly, and the output
+// -ss 0 is what discards the now-negative cues (without it ffmpeg shifts
+// everything forward to keep them).
+func timingArgs(input string, ss, delay time.Duration) []string {
+	shift := delay - ss
+	if shift == 0 {
+		return []string{"-i", input}
+	}
+	args := []string{"-itsoffset", fmt.Sprintf("%.3f", shift.Seconds()), "-i", input}
+	if shift < 0 {
+		args = append(args, "-ss", "0.000")
+	}
+	return args
+}
+
 // ExtractText extracts an embedded text subtitle track (by subtitle-stream index,
 // i.e. the s:N selector) to a file in destDir, returning its path. The output
 // format is the device profile's choice (webOS renders SRT but not WebVTT over
@@ -29,17 +53,13 @@ func codecAndMuxer(format engine.SubFormat) (codec, muxer string) {
 //
 // ss must be the offset the *stream the TV plays* starts at: 0 for direct-play
 // (which keeps the file's own absolute timeline), or the transcode's -ss for a
-// transcoded stream, whose timestamps ffmpeg rebases to 0. Input-seeking the
-// extraction rebases the cue times the same way, keeping the two in step.
-func ExtractText(ctx context.Context, input string, subIndex int, ss time.Duration, destDir string, format engine.SubFormat) (string, error) {
+// transcoded stream, whose timestamps ffmpeg rebases to 0. delay is the user's
+// sync adjustment (positive shows each cue later). See timingArgs.
+func ExtractText(ctx context.Context, input string, subIndex int, ss, delay time.Duration, destDir string, format engine.SubFormat) (string, error) {
 	codec, muxer := codecAndMuxer(format)
-	out := filepath.Join(destDir, fmt.Sprintf("subs.%d.%d%s", subIndex, int64(ss.Seconds()), format.Ext()))
-	args := []string{"-y"}
-	if ss > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", ss.Seconds()))
-	}
+	out := filepath.Join(destDir, fmt.Sprintf("subs.%d.%d.%d%s", subIndex, ss.Milliseconds(), delay.Milliseconds(), format.Ext()))
+	args := append([]string{"-y"}, timingArgs(input, ss, delay)...)
 	args = append(args,
-		"-i", input,
 		"-map", fmt.Sprintf("0:s:%d", subIndex),
 		"-c:s", codec,
 		"-f", muxer, out,
@@ -49,9 +69,9 @@ func ExtractText(ctx context.Context, input string, subIndex int, ss time.Durati
 		return "", fmt.Errorf("extract subtitle track %d: %w: %s", subIndex, err, lastLine(b))
 	}
 	if noCues(out, format) {
-		// Seeking past the last cue legitimately yields a cue-less file; only the
-		// unseeked case means the track itself was unusable.
-		if ss > 0 {
+		// Shifting past the last cue legitimately yields a cue-less file; only the
+		// unshifted (or later-shifted) case means the track itself was unusable.
+		if delay-ss < 0 {
 			return "", errNoCuesAfterOffset
 		}
 		return "", fmt.Errorf("extracted subtitle track %d is empty", subIndex)
@@ -65,27 +85,25 @@ func ExtractText(ctx context.Context, input string, subIndex int, ss time.Durati
 var errNoCuesAfterOffset = fmt.Errorf("no subtitle cues after the start offset")
 
 // ShiftText rewrites an external subtitle file so its cue times are relative to
-// ss and its format matches the profile's choice, returning the new path (the
-// original is left untouched). Same reason as ExtractText's ss: a transcoded
-// stream starts at 0, so an absolutely-timed sidecar would run ss too late.
-// ss == 0 with a sidecar already in the right format returns the input unchanged.
-func ShiftText(ctx context.Context, path string, ss time.Duration, destDir string, format engine.SubFormat) (string, error) {
-	if ss <= 0 && filepath.Ext(path) == format.Ext() {
+// ss, moved by the sync delay, and in the profile's format, returning the new
+// path (the original is left untouched). Same reason as ExtractText's ss: a
+// transcoded stream starts at 0, so an absolutely-timed sidecar would run ss too
+// late. With no shift and a sidecar already in the right format it returns the
+// input unchanged.
+func ShiftText(ctx context.Context, path string, ss, delay time.Duration, destDir string, format engine.SubFormat) (string, error) {
+	if ss == 0 && delay == 0 && filepath.Ext(path) == format.Ext() {
 		return path, nil
 	}
 	codec, muxer := codecAndMuxer(format)
-	out := filepath.Join(destDir, fmt.Sprintf("sidecar.%d%s", int64(ss.Seconds()), format.Ext()))
-	args := []string{"-y"}
-	if ss > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", ss.Seconds()))
-	}
-	args = append(args, "-i", path, "-c:s", codec, "-f", muxer, out)
+	out := filepath.Join(destDir, fmt.Sprintf("sidecar.%d.%d%s", ss.Milliseconds(), delay.Milliseconds(), format.Ext()))
+	args := append([]string{"-y"}, timingArgs(path, ss, delay)...)
+	args = append(args, "-c:s", codec, "-f", muxer, out)
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("shift subtitle %s: %w: %s", filepath.Base(path), err, lastLine(b))
 	}
 	if noCues(out, format) {
-		if ss > 0 {
+		if delay-ss < 0 {
 			return "", errNoCuesAfterOffset
 		}
 		return "", fmt.Errorf("subtitle %s converted empty", filepath.Base(path))

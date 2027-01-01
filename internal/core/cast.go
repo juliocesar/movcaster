@@ -662,7 +662,7 @@ func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir st
 
 	var d delivery
 	var err error
-	d.label, d.build, d.resoft, err = applySubtitles(srv, media, abs, tmpDir, dec, audio, ss, subOffset)
+	d.label, d.build, d.resoft, err = applySubtitles(srv, media, abs, tmpDir, dec, audio, ss, subOffset, sub.Delay)
 	if err != nil {
 		return delivery{}, err
 	}
@@ -726,8 +726,9 @@ func clearSoft(media *engine.Media) {
 // helper serves both the initial cast and a live switch. audio is the a:N stream
 // a burn-in or mux-soft output carries.
 // subOffset is the offset the served cue times must be rebased by (0 to keep the
-// file's absolute timeline); see softSubFn.
-func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, dec subs.Decision, audio int, ss, subOffset time.Duration) (label string, build func(time.Duration) []string, resoft softSubFn, err error) {
+// file's absolute timeline); see softSubFn. delay is the user's sync adjustment,
+// applied to soft subs only.
+func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, dec subs.Decision, audio int, ss, subOffset, delay time.Duration) (label string, build func(time.Duration) []string, resoft softSubFn, err error) {
 	switch dec.Kind {
 	case subs.None:
 		return "", nil, nil, nil
@@ -735,7 +736,7 @@ func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, de
 	case subs.SoftSidecar:
 		sidecar, format := dec.SidecarPath, dec.Format
 		resoft = func(ctx context.Context, at time.Duration, m *engine.Media) error {
-			shifted, err := subs.ShiftText(ctx, sidecar, at, tmpDir, format)
+			shifted, err := subs.ShiftText(ctx, sidecar, at, delay, tmpDir, format)
 			if subs.NoCuesAfterOffset(err) {
 				clearSoft(m)
 				return nil
@@ -750,13 +751,13 @@ func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, de
 		if err := resoft(sctx, subOffset, media); err != nil {
 			return "", nil, nil, err
 		}
-		label = "soft: " + filepath.Base(sidecar)
+		label = "soft: " + filepath.Base(sidecar) + fmtDelay(delay)
 		return label, nil, resoft, nil
 
 	case subs.SoftExtract:
 		idx, format := dec.Track.SubIndex, dec.Format
 		resoft = func(ctx context.Context, at time.Duration, m *engine.Media) error {
-			extracted, err := subs.ExtractText(ctx, abs, idx, at, tmpDir, format)
+			extracted, err := subs.ExtractText(ctx, abs, idx, at, delay, tmpDir, format)
 			if subs.NoCuesAfterOffset(err) {
 				clearSoft(m)
 				return nil
@@ -771,7 +772,7 @@ func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, de
 		if err := resoft(ectx, subOffset, media); err != nil {
 			return "", nil, nil, err
 		}
-		label = fmt.Sprintf("soft: embedded track %d", idx)
+		label = fmt.Sprintf("soft: embedded track %d", idx) + fmtDelay(delay)
 		return label, nil, resoft, nil
 
 	case subs.MuxSoft:
@@ -794,6 +795,14 @@ func applySubtitles(srv MediaServer, media *engine.Media, abs, tmpDir string, de
 		return label, build, nil, nil
 	}
 	return "", nil, nil, nil
+}
+
+// fmtDelay is the label suffix for a subtitle sync delay: " (+0.50s)", or "" at 0.
+func fmtDelay(d time.Duration) string {
+	if d == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%+.2fs)", d.Seconds())
 }
 
 // subChoice is one entry in the live subtitle picker: a display label plus the
@@ -944,6 +953,32 @@ func (c *Cast) SetSubtitle(ctx context.Context, idx int) error {
 	return c.restartWith(ctx, func(sub *SubtitleOptions, _ *int) {
 		*sub = c.subChoices[idx].opts
 	}, func() { c.activeSub = idx })
+}
+
+// CanShiftSubtitles reports whether the live delivery takes a sync delay: only
+// soft subtitles do (they are re-cut per delivery; burned or muxed subs are not).
+func (c *Cast) CanShiftSubtitles() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resoft != nil
+}
+
+// SubtitleDelay returns the live soft-subtitle sync delay (positive = later).
+func (c *Cast) SubtitleDelay() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subOpts.Delay
+}
+
+// SetSubtitleDelay re-cuts the soft subtitle with cues shifted by d (positive =
+// later) and re-points the TV at it from the current position. Neither engine can
+// move cues in place, so this is a restart like a track switch, keeping the track
+// and the audio. Picking another track resets the delay (each has its own timing).
+func (c *Cast) SetSubtitleDelay(ctx context.Context, d time.Duration) error {
+	if !c.CanShiftSubtitles() {
+		return fmt.Errorf("subtitle sync needs soft subtitles")
+	}
+	return c.restartWith(ctx, func(sub *SubtitleOptions, _ *int) { sub.Delay = d }, nil)
 }
 
 // AudioChoices returns the audio picker labels, indexed by a:N.

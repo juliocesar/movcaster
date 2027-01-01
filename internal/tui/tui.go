@@ -79,6 +79,19 @@ type NoticeController interface {
 	Notice() (text string, warn bool)
 }
 
+// SubtitleSyncController is the optional capability of shifting soft subtitles
+// earlier or later, implemented by *core.Cast. With the subtitle picker open,
+// left/right move the delay; it applies only while CanShiftSubtitles (soft subs).
+type SubtitleSyncController interface {
+	CanShiftSubtitles() bool
+	SubtitleDelay() time.Duration
+	SetSubtitleDelay(ctx context.Context, d time.Duration) error
+}
+
+// subDelayStep is how far one left/right press in the subtitle picker moves the
+// cues.
+const subDelayStep = 250 * time.Millisecond
+
 // pickerKind is what the shared track picker is choosing.
 type pickerKind int
 
@@ -117,7 +130,12 @@ type spinMsg time.Time
 type seekFireMsg struct{ gen int }
 type seekDoneMsg struct{ err error }
 
-// switchDoneMsg reports the result of a live subtitle or audio switch.
+// delayFireMsg fires seekDebounce after a subtitle sync keypress; gen lets a
+// newer press supersede an older pending one, so a burst costs one restart.
+type delayFireMsg struct{ gen int }
+
+// switchDoneMsg reports the result of a live subtitle or audio switch (or a
+// subtitle sync change, which restarts the same way).
 type switchDoneMsg struct{ err error }
 
 type model struct {
@@ -169,6 +187,15 @@ type model struct {
 	menuScroll  int // index of the first visible picker row (releases with 40+ tracks overflow)
 	switching   bool
 	switchKind  pickerKind // what the in-flight switch changes, for the status line
+	syncing     bool       // the in-flight restart applies a subtitle sync delay
+
+	// Subtitle sync (SubtitleSyncController): subDelay is the shown delay, moved
+	// at once by each press; delayGen debounces the restart that applies it, and
+	// delayPending marks presses not yet sent (a finishing restart must not
+	// overwrite them).
+	subDelay     time.Duration
+	delayGen     int
+	delayPending bool
 
 	// Connecting phase (Start): ctrl is nil until readyMsg adopts it, so every
 	// command that touches the controller is gated on !connecting. statusLines
@@ -460,8 +487,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case delayFireMsg:
+		if msg.gen != m.delayGen { // a newer keypress superseded this one
+			return m, nil
+		}
+		sc, ok := m.ctrl.(SubtitleSyncController)
+		if !ok {
+			return m, nil
+		}
+		d := m.subDelay
+		m.switching, m.syncing, m.delayPending = true, true, false
+		return m, func() tea.Msg {
+			ctx, cancel := withCtx(60 * time.Second)
+			defer cancel()
+			return switchDoneMsg{err: sc.SetSubtitleDelay(ctx, d)}
+		}
+
 	case switchDoneMsg:
-		m.switching = false
+		m.switching, m.syncing = false, false
+		// The live delay is the truth: it reverts a failed change and picks up the
+		// reset a track switch makes. Presses made meanwhile still win.
+		if sc, ok := m.ctrl.(SubtitleSyncController); ok && !m.delayPending {
+			m.subDelay = sc.SubtitleDelay()
+		}
 		if msg.err != nil {
 			m.lastErr = msg.err
 			return m, nil
@@ -615,6 +663,35 @@ func (m *model) openMenu(kind pickerKind, choices []string, active int) {
 	vis := m.menuVisibleRows()
 	m.menuScroll = scrollFor(m.menuCursor, m.menuCursor-vis/2, vis, len(choices))
 	m.menuOpen = true
+	if sc, ok := m.syncCtrl(); ok {
+		m.subDelay = sc.SubtitleDelay()
+	}
+}
+
+// syncCtrl returns the subtitle sync capability when it applies right now: the
+// subtitle picker is open and the live delivery is soft.
+func (m model) syncCtrl() (SubtitleSyncController, bool) {
+	if m.menuKind != pickSubs {
+		return nil, false
+	}
+	sc, ok := m.ctrl.(SubtitleSyncController)
+	if !ok || !sc.CanShiftSubtitles() {
+		return nil, false
+	}
+	return sc, true
+}
+
+// nudgeDelay moves the shown subtitle delay by one step in dir (-1 earlier, +1
+// later) and (re)arms the debounce that applies it.
+func (m *model) nudgeDelay(dir int) tea.Cmd {
+	if _, ok := m.syncCtrl(); !ok {
+		return nil
+	}
+	m.subDelay += time.Duration(dir) * subDelayStep
+	m.delayPending = true
+	m.delayGen++
+	gen := m.delayGen
+	return tea.Tick(seekDebounce, func(time.Time) tea.Msg { return delayFireMsg{gen} })
 }
 
 // menuKey is the key that opened (and so also closes) the current picker.
@@ -643,7 +720,8 @@ func (m model) applyChoice(idx int) func(context.Context) error {
 
 // handleMenuKey handles keystrokes while a picker is open. Up/Down (k/j) move the
 // cursor one row, PgUp/PgDn (ctrl+u/ctrl+d) a screenful, Home/End (g/G) jump to
-// the ends, Enter applies the highlighted choice (kicking off the switch), Esc or
+// the ends, Left/Right (h/l) in the subtitle picker shift soft subtitles 0.25s
+// earlier/later, Enter applies the highlighted choice (kicking off the switch), Esc or
 // the picker's own key (s/a) close without changing anything, and q/ctrl+c still
 // quit. The visible window follows the cursor — a release can carry 40+ subtitle
 // tracks, which does not fit on screen.
@@ -670,12 +748,30 @@ func (m model) handleMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "end", "G":
 		m.menuCursor = last
 
+	case "left", "h":
+		cmd := m.nudgeDelay(-1)
+		return m, cmd
+
+	case "right", "l":
+		cmd := m.nudgeDelay(1)
+		return m, cmd
+
 	case "esc", m.menuKey():
 		m.menuOpen = false
 		return m, nil
 
 	case "enter":
 		m.menuOpen = false
+		if m.menuKind == pickSubs {
+			// Enter on the track being synced confirms its delay: re-picking it
+			// would reset that. Another track starts from its own timing, so drop
+			// a delay still waiting to be applied.
+			if sc, ok := m.ctrl.(SubtitleController); ok && m.subDelay != 0 && m.menuCursor == sc.ActiveSubtitle() {
+				return m, nil
+			}
+			m.delayGen++
+			m.delayPending = false
+		}
 		apply := m.applyChoice(m.menuCursor)
 		if apply == nil {
 			return m, nil
@@ -774,7 +870,9 @@ func (m model) View() string {
 		times += "  → seeking…"
 	}
 	if m.switching {
-		if m.switchKind == pickAudio {
+		if m.syncing {
+			times += "  → syncing subtitles…"
+		} else if m.switchKind == pickAudio {
 			times += "  → switching audio…"
 		} else {
 			times += "  → switching subtitles…"
@@ -882,6 +980,9 @@ func (m model) renderMenu() string {
 	if total > visible {
 		head = fmt.Sprintf("%s  (↑/↓ select · pgup/pgdn page · g/G ends · enter apply · esc cancel)   %d/%d",
 			name, m.menuCursor+1, total)
+	}
+	if _, ok := m.syncCtrl(); ok {
+		head += fmt.Sprintf("   ←/→ sync %+.2fs", m.subDelay.Seconds())
 	}
 	b.WriteString(" " + dimStyle.Render(head) + "\n")
 

@@ -44,6 +44,9 @@ type SubtitleOptions struct {
 	Soft       bool // force soft (errors if the chosen track is bitmap)
 	MuxSoft    bool // experimental: remux a bitmap track as soft instead of burning
 	TrackIndex int  // explicit subtitle stream index (s:N); -1 = auto
+	// Delay shifts soft subtitle cues (positive = shown later) to fix a badly
+	// synced track. Burn-in, mux-soft and Off ignore it.
+	Delay time.Duration
 }
 
 // CastRequest fully describes a desired cast.

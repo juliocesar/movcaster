@@ -2,7 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -743,5 +745,195 @@ func TestFailedStateDoesNotEnd(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "FAILED") {
 		t.Error("the state line should say FAILED")
+	}
+}
+
+// fakeSyncCtrl adds subtitle sync to fakeSubCtrl (satisfies SubtitleSyncController).
+type fakeSyncCtrl struct {
+	fakeSubCtrl
+	soft     bool
+	delay    time.Duration
+	setDelay []time.Duration
+}
+
+func (f *fakeSyncCtrl) CanShiftSubtitles() bool      { return f.soft }
+func (f *fakeSyncCtrl) SubtitleDelay() time.Duration { return f.delay }
+func (f *fakeSyncCtrl) SetSubtitleDelay(_ context.Context, d time.Duration) error {
+	f.setDelay = append(f.setDelay, d)
+	f.delay = d
+	return nil
+}
+
+// Each press moves the shown delay 0.25s at once; only the last press of a burst
+// fires, applying the summed delay in one restart.
+func TestSubSyncKeysDebounce(t *testing.T) {
+	f := &fakeSyncCtrl{fakeSubCtrl: fakeSubCtrl{choices: []string{"A", "Off"}}, soft: true, delay: 500 * time.Millisecond}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24}
+	mi, _ := m.Update(keyRune('s'))
+	m = mi.(model)
+	if m.subDelay != 500*time.Millisecond {
+		t.Fatalf("opening the picker: subDelay = %v, want the live 500ms", m.subDelay)
+	}
+
+	var cmds []tea.Cmd
+	for _, k := range []tea.KeyMsg{{Type: tea.KeyRight}, {Type: tea.KeyRight}, {Type: tea.KeyLeft}, keyRune('l')} {
+		var cmd tea.Cmd
+		mi, cmd = m.Update(k)
+		m = mi.(model)
+		if cmd == nil {
+			t.Fatal("a sync press must arm the debounce")
+		}
+		cmds = append(cmds, cmd)
+	}
+	if m.subDelay != time.Second {
+		t.Fatalf("subDelay = %v, want 1s", m.subDelay)
+	}
+	if !strings.Contains(m.View(), "sync +1.00s") {
+		t.Errorf("picker header should show the delay:\n%s", m.View())
+	}
+	if !m.menuOpen {
+		t.Fatal("sync keys must keep the picker open")
+	}
+
+	// Stale timers are ignored; the latest one starts the restart.
+	for _, gen := range []int{1, 2, 3} {
+		mi, cmd := m.Update(delayFireMsg{gen})
+		m = mi.(model)
+		if cmd != nil || m.switching {
+			t.Fatalf("stale gen %d fired", gen)
+		}
+	}
+	mi, cmd := m.Update(delayFireMsg{m.delayGen})
+	m = mi.(model)
+	if !m.switching || cmd == nil || !strings.Contains(m.View(), "syncing subtitles") {
+		t.Fatalf("latest gen: switching=%v cmd=%v", m.switching, cmd != nil)
+	}
+	done := cmd()
+	if len(f.setDelay) != 1 || f.setDelay[0] != time.Second {
+		t.Fatalf("SetSubtitleDelay calls = %v, want [1s]", f.setDelay)
+	}
+	mi, _ = m.Update(done)
+	m = mi.(model)
+	if m.switching || m.syncing || m.subDelay != time.Second {
+		t.Fatalf("after done: switching=%v syncing=%v subDelay=%v", m.switching, m.syncing, m.subDelay)
+	}
+}
+
+// Without soft subtitles (burn-in, off) the arrows do nothing and no hint shows.
+func TestSubSyncKeysNeedSoftSubs(t *testing.T) {
+	f := &fakeSyncCtrl{fakeSubCtrl: fakeSubCtrl{choices: []string{"A", "Off"}}}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24}
+	mi, _ := m.Update(keyRune('s'))
+	m = mi.(model)
+	mi, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = mi.(model)
+	if cmd != nil || m.subDelay != 0 {
+		t.Fatalf("not shiftable: cmd=%v subDelay=%v", cmd != nil, m.subDelay)
+	}
+	if strings.Contains(m.View(), "sync") {
+		t.Errorf("no sync hint without soft subs:\n%s", m.View())
+	}
+}
+
+// The audio picker ignores the sync keys.
+func TestSubSyncKeysIgnoredInAudioPicker(t *testing.T) {
+	f := &fakeSyncCtrl{soft: true}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24, menuOpen: true, menuKind: pickAudio, menuChoices: []string{"a", "b"}}
+	mi, cmd := m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m = mi.(model)
+	if cmd != nil || m.subDelay != 0 {
+		t.Fatalf("audio picker: cmd=%v subDelay=%v", cmd != nil, m.subDelay)
+	}
+}
+
+// A failed change reverts the shown delay to the live one.
+func TestSubSyncFailureReverts(t *testing.T) {
+	f := &fakeSyncCtrl{soft: true, delay: 250 * time.Millisecond}
+	m := model{ctrl: f, prog: newTestProgress(), switching: true, syncing: true, subDelay: time.Second}
+	mi, _ := m.Update(switchDoneMsg{err: errors.New("tv said no")})
+	m = mi.(model)
+	if m.subDelay != 250*time.Millisecond || m.lastErr == nil {
+		t.Fatalf("subDelay=%v lastErr=%v, want reverted to 250ms with the error shown", m.subDelay, m.lastErr)
+	}
+}
+
+// Presses made while a sync restart is in flight survive its completion.
+func TestSubSyncPressDuringRestartSurvives(t *testing.T) {
+	f := &fakeSyncCtrl{fakeSubCtrl: fakeSubCtrl{choices: []string{"A", "Off"}}, soft: true}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24}
+	mi, _ := m.Update(keyRune('s'))
+	m = mi.(model)
+	mi, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = mi.(model)
+	mi, cmd := m.Update(delayFireMsg{m.delayGen})
+	m = mi.(model)
+	done := cmd() // applies +0.25s
+
+	mi, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight}) // pressed while that restart ran
+	m = mi.(model)
+	mi, _ = m.Update(done)
+	m = mi.(model)
+	if m.subDelay != 500*time.Millisecond {
+		t.Fatalf("subDelay = %v, want the pending 500ms kept", m.subDelay)
+	}
+	mi, cmd = m.Update(delayFireMsg{m.delayGen})
+	m = mi.(model)
+	cmd()
+	if want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond}; !reflect.DeepEqual(f.setDelay, want) {
+		t.Fatalf("SetSubtitleDelay calls = %v, want %v", f.setDelay, want)
+	}
+}
+
+// Enter on the track being synced confirms the delay: it closes the picker
+// without re-picking the track (which would reset it), and a pending press fires.
+func TestSubSyncEnterKeepsDelay(t *testing.T) {
+	f := &fakeSyncCtrl{fakeSubCtrl: fakeSubCtrl{choices: []string{"A", "B", "Off"}}, soft: true}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24}
+	for _, k := range []tea.KeyMsg{keyRune('s'), {Type: tea.KeyRight}} {
+		mi, _ := m.Update(k)
+		m = mi.(model)
+	}
+	mi, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mi.(model)
+	if cmd != nil || m.menuOpen || m.switching {
+		t.Fatalf("enter on the synced track: cmd=%v open=%v switching=%v", cmd != nil, m.menuOpen, m.switching)
+	}
+	mi, cmd = m.Update(delayFireMsg{m.delayGen})
+	m = mi.(model)
+	if cmd == nil {
+		t.Fatal("the pending delay must still be applied")
+	}
+	cmd()
+	if want := []time.Duration{250 * time.Millisecond}; !reflect.DeepEqual(f.setDelay, want) {
+		t.Fatalf("SetSubtitleDelay calls = %v, want %v", f.setDelay, want)
+	}
+}
+
+// Picking another track drops a delay not yet applied: it was meant for the old one.
+func TestSubSyncOtherTrackDropsPendingDelay(t *testing.T) {
+	f := &fakeSyncCtrl{fakeSubCtrl: fakeSubCtrl{choices: []string{"A", "B", "Off"}}, soft: true}
+	m := model{ctrl: f, prog: newTestProgress(), height: 24}
+	for _, k := range []tea.KeyMsg{keyRune('s'), {Type: tea.KeyRight}} {
+		mi, _ := m.Update(k)
+		m = mi.(model)
+	}
+	armed := m.delayGen
+	mi, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = mi.(model)
+	mi, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mi.(model)
+	if cmd == nil || !m.switching {
+		t.Fatal("enter on another track must switch to it")
+	}
+	done := cmd()
+	mi, late := m.Update(delayFireMsg{armed})
+	m = mi.(model)
+	if late != nil {
+		t.Fatal("the old track's delay fired on the new one")
+	}
+	mi, _ = m.Update(done)
+	m = mi.(model)
+	if m.subDelay != 0 || len(f.setDelay) != 0 {
+		t.Fatalf("after the switch: subDelay=%v setDelay=%v", m.subDelay, f.setDelay)
 	}
 }
