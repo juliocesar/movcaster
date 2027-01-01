@@ -136,6 +136,16 @@ func (d hostDevice) Open(context.Context) (Session, error) { return nil, ErrNotT
 
 // A TV answering on two engines shows up once, under the engine registered
 // first, whichever order discovery returned them in; other TVs are untouched.
+func TestAhead(t *testing.T) {
+	withRegistry(t, fakeEngine{name: "native"}, fakeEngine{name: "generic"})
+	if got := Ahead("generic"); len(got) != 1 || got[0] != "native" {
+		t.Fatalf("Ahead(generic) = %v", got)
+	}
+	if got := Ahead("native"); len(got) != 0 {
+		t.Fatalf("Ahead(native) = %v", got)
+	}
+}
+
 func TestPreferredPerHost(t *testing.T) {
 	withRegistry(t, fakeEngine{name: "native"}, fakeEngine{name: "generic"})
 	devs := []Device{

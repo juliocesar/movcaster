@@ -16,6 +16,10 @@ type Config struct {
 	// config, or pre-engine state) means "try every engine against that host",
 	// which is exactly what the single-engine behavior was.
 	LastDeviceEngine string `json:"last_device_engine,omitempty"`
+	// LastDeviceEngineChosen means the user asked for that engine (-t dlna:host,
+	// --engine). Only then does it win over an engine ranked ahead of it: one that
+	// was merely the only one to answer must not stick.
+	LastDeviceEngineChosen bool `json:"last_device_engine_chosen,omitempty"`
 	// DeviceProfiles overrides an engine's default capability profile per
 	// device, keyed by "engine:host" (e.g. "googlecast:192.168.1.20"). Filled by
 	// hand or pasted from `movcaster --probe-device` output.

@@ -179,22 +179,67 @@ func TestSelectDevicePrefersSaved(t *testing.T) {
 	}
 }
 
-// Two engines can expose the same host (a TV that speaks both). A saved engine
-// disambiguates; an old config without one still matches by host alone.
+// Two engines can expose the same host (a TV that speaks both). An engine the
+// user chose wins; an old config without one still matches by host alone.
 func TestSelectDevicePrefersSavedEngine(t *testing.T) {
 	dl := device("TV (dlna)", "10.0.0.5:1")
 	gc := device("TV (cast)", "10.0.0.5:8009")
 	gc.eng = "googlecast"
 	a := New(Options{
 		Finder: fakeFinder{devices: []engine.Device{dl, gc}},
-		Store:  &fakeStore{cfg: config.Config{LastDeviceHost: "10.0.0.5", LastDeviceEngine: "googlecast"}},
+		Store:  &fakeStore{cfg: config.Config{LastDeviceHost: "10.0.0.5", LastDeviceEngine: "googlecast", LastDeviceEngineChosen: true}},
 	})
 	d, err := a.selectDevice(context.Background(), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.Engine() != "googlecast" {
-		t.Fatalf("expected the saved engine's device, got %s", d.Engine())
+		t.Fatalf("expected the chosen engine's device, got %s", d.Engine())
+	}
+}
+
+// A Google TV whose Cast answer was missed is found as its DLNA renderer only.
+// Asking it directly must bring Cast back, even with DLNA saved from an earlier
+// miss, unless the user is the one who named DLNA.
+func TestSelectDeviceUpgradesMissedEngine(t *testing.T) {
+	dl := device("TV (dlna)", "10.0.0.5:16210")
+	gc := device("TV (cast)", "10.0.0.5:8009")
+	gc.eng = "googlecast"
+	saved := config.Config{LastDeviceHost: "10.0.0.5", LastDeviceEngine: "dlna"}
+	chosen := saved
+	chosen.LastDeviceEngineChosen = true
+
+	for _, tc := range []struct {
+		name, target, only string
+		cfg                config.Config
+		resolved           engine.Device
+		want               string
+	}{
+		{"nothing saved", "", "", config.Config{}, gc, "googlecast"},
+		{"dlna saved by a miss", "", "", saved, gc, "googlecast"},
+		{"bare target", "10.0.0.5", "", chosen, gc, "googlecast"},
+		{"dlna chosen earlier", "", "", chosen, gc, "dlna"},
+		{"dlna chosen now", "", "dlna", config.Config{}, gc, "dlna"},
+		{"dlna url", "http://10.0.0.5:16210/desc.xml", "", config.Config{}, gc, "dlna"},
+		{"tv speaks dlna only", "", "", saved, nil, "dlna"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fakeFinder{devices: []engine.Device{dl}, resolved: tc.resolved}
+			a := New(Options{Finder: f, Store: &fakeStore{cfg: tc.cfg}})
+			a.enginesAhead = func(name string) []string {
+				if name == "dlna" {
+					return []string{"googlecast"}
+				}
+				return nil
+			}
+			d, err := a.selectDevice(context.Background(), tc.target, tc.only)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Engine() != tc.want {
+				t.Fatalf("engine = %s, want %s", d.Engine(), tc.want)
+			}
+		})
 	}
 }
 

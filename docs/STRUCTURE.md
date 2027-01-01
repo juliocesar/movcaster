@@ -186,9 +186,13 @@ before (event reporting).
   defaults wire the engine registry + real impls.
 - `Doctor(ctx)` — ffmpeg/ffprobe present *and* runnable.
 - `selectDevice(target, only)` — quick discovery pass → `pickDevice`: saved
-  host + engine exactly, else the saved host under its preferred engine, else
+  host on the engine the user chose for it (`LastDeviceEngineChosen`, set by
+  `-t engine:host` / `--engine`), else under its preferred engine, else
   the sole TV (multi-engine TVs count once); else "Looking for a TV..." + `waitForDevice` (retries + a
-  direct Resolve of the saved host, which survives dropped multicast).
+  direct Resolve of the saved host, which survives dropped multicast). Unless
+  the user named the engine, `preferEngine` then asks the TV directly for the
+  engines ranked ahead (`engine.Ahead`): a missed mDNS answer otherwise leaves
+  a Google TV on its generic DLNA renderer.
   `selectTarget`: match discovered (preferred per host) by host IP first, else
   `finder.Resolve`. `ListDevices` → `[]ListedDevice{Device, Also}`.
 - `DeviceProfile(dev)` (deviceprofile.go) — engine default merged with the
@@ -376,7 +380,7 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   seeking/switching) as before.
 
 ### `internal/config` — persistence
-- `Config{LastDeviceHost, LastDeviceEngine, DeviceProfiles, LearnedRefusals}` at
+- `Config{LastDeviceHost, LastDeviceEngine, LastDeviceEngineChosen, DeviceProfiles, LearnedRefusals}` at
   `os.UserConfigDir()/movcaster/config.json`. `LastDeviceEngine` empty (old
   config) = try every engine against the host — never fail on an old config.
   `DeviceProfiles` maps `"engine:host"` → `ProfileOverride{containers,

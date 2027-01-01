@@ -136,6 +136,15 @@ func Rank(name string) int {
 	return len(registry)
 }
 
+// Ahead lists the engines preferred over the named one, best first.
+func Ahead(name string) []string {
+	var names []string
+	for _, e := range registry[:Rank(name)] {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 // PreferredPerHost collapses devices that share a host (one TV speaking several
 // protocols, e.g. a Google TV that also runs a DLNA renderer) to the one whose
 // engine ranks first, so each TV shows up once. also maps each kept device's

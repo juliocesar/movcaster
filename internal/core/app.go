@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juliocesar/movcaster/internal/config"
 	"github.com/juliocesar/movcaster/internal/engine"
 )
 
@@ -22,6 +23,9 @@ type App struct {
 	resume    resumeStore
 	onEvent   func(Event)
 	clock     func() time.Time
+	// enginesAhead lists the engines preferred over a named one (engine.Ahead);
+	// a field so tests need no global registry.
+	enginesAhead func(name string) []string
 }
 
 // Options configures an App. All fields are optional; zero values wire the
@@ -66,6 +70,8 @@ func New(opts Options) *App {
 		resume:    opts.Resume,
 		onEvent:   opts.OnEvent,
 		clock:     opts.Now,
+
+		enginesAhead: engine.Ahead,
 	}
 	if a.clock == nil {
 		a.clock = time.Now
@@ -192,14 +198,57 @@ func (a *App) ResolveDevice(ctx context.Context, target, only string) (engine.De
 const (
 	quickDiscover = 5 * time.Second
 	deepDiscover  = 10 * time.Second
+	// upgradeProbe bounds the direct check for a better engine: a LAN handshake.
+	upgradeProbe = 2 * time.Second
 )
 
 // selectDevice resolves the target to a device. Empty target picks the saved or
 // sole device, and when none answer the quick pass it falls back to a longer
 // search (with user feedback) before giving up. A target matches by host IP
 // (robust to a TV's dynamic control port), falling back to the engines' own
-// Resolve paths (unicast probe, direct connection, description URL).
+// Resolve paths (unicast probe, direct connection, description URL). Unless the
+// user named an engine, the result is upgraded to the best one the TV speaks.
 func (a *App) selectDevice(ctx context.Context, target, only string) (engine.Device, error) {
+	d, err := a.findDevice(ctx, target, only)
+	if err != nil || engineChosen(target, only) || strings.Contains(target, "://") {
+		return d, err
+	}
+	if target == "" && chosenBefore(a.store.Load(), d) {
+		return d, nil
+	}
+	return a.preferEngine(ctx, d), nil
+}
+
+// engineChosen reports whether the user named the engine to cast through.
+func engineChosen(target, only string) bool {
+	prefix, _ := engine.SplitTarget(target)
+	return only != "" || prefix != ""
+}
+
+// chosenBefore reports whether d is the saved device on an engine the user
+// named in an earlier cast.
+func chosenBefore(cfg config.Config, d engine.Device) bool {
+	return cfg.LastDeviceEngineChosen &&
+		d.Host() == cfg.LastDeviceHost && d.Engine() == cfg.LastDeviceEngine
+}
+
+// preferEngine asks the TV directly whether it speaks an engine ranked ahead of
+// the one it was found on. Discovery can miss one: a dropped mDNS answer leaves
+// a Google TV looking like its generic DLNA renderer, which plays far less.
+func (a *App) preferEngine(ctx context.Context, d engine.Device) engine.Device {
+	for _, name := range a.enginesAhead(d.Engine()) {
+		rctx, cancel := context.WithTimeout(ctx, upgradeProbe)
+		better, err := a.finder.Resolve(rctx, d.Host(), name)
+		cancel()
+		if err == nil {
+			return better
+		}
+	}
+	return d
+}
+
+// findDevice is selectDevice before the engine upgrade.
+func (a *App) findDevice(ctx context.Context, target, only string) (engine.Device, error) {
 	if target != "" {
 		return a.selectTarget(ctx, target, only)
 	}
@@ -225,21 +274,17 @@ func (a *App) selectDevice(ctx context.Context, target, only string) (engine.Dev
 
 // pickDevice returns the device to use from a discovery result, and how many
 // distinct TVs it holds. A TV answering on several engines counts once, under
-// its preferred engine (engine.PreferredPerHost). The saved device wins: an
-// exact host + engine match first (so a TV deliberately cast to through a
-// secondary engine, e.g. -t dlna:host, keeps it), else the saved host under its
-// preferred engine (an old config without an engine, or a saved engine that
-// didn't answer this time). Otherwise the sole TV, or nil when the choice is
-// ambiguous or empty.
+// its preferred engine (engine.PreferredPerHost). The saved device wins: on the
+// engine the user chose for it (so a TV deliberately cast to through a secondary
+// engine, e.g. -t dlna:host, keeps it), else under its preferred engine.
+// Otherwise the sole TV, or nil when the choice is ambiguous or empty.
 func (a *App) pickDevice(devices []engine.Device) (engine.Device, int) {
 	cfg := a.store.Load()
 	kept, _ := engine.PreferredPerHost(devices)
 	if saved := cfg.LastDeviceHost; saved != "" {
-		if cfg.LastDeviceEngine != "" {
-			for _, d := range devices {
-				if d.Host() == saved && d.Engine() == cfg.LastDeviceEngine {
-					return d, len(kept)
-				}
+		for _, d := range devices {
+			if chosenBefore(cfg, d) {
+				return d, len(kept)
 			}
 		}
 		for _, d := range kept {

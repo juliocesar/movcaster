@@ -411,6 +411,7 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 
 	// Remember this device so a future bare `movcaster <file>` finds it again.
 	a.updateConfig(func(c *config.Config) {
+		c.LastDeviceEngineChosen = engineChosen(req.Target, req.Engine) || chosenBefore(*c, dev)
 		c.LastDeviceHost, c.LastDeviceEngine = dev.Host(), dev.Engine()
 	})
 
