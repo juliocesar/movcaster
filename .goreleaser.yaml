@@ -57,14 +57,13 @@ homebrew_casks:
       name: goreleaser
       email: noreply@github.com
     # Strip the macOS quarantine xattr so the unsigned binary runs without a
-    # Gatekeeper "Not Opened" prompt. Homebrew still quarantines cask downloads
-    # (dropping this hook in v0.11.0 broke the first run). Homebrew 7 warns
-    # that the `postflight` block this renders is deprecated, and its
-    # replacement, postflight_steps, can't run xattr. The lasting fix is
-    # signing + notarizing (GoReleaser's notarize.macos).
+    # Gatekeeper "Not Opened" prompt: Homebrew quarantines cask downloads, so
+    # this must stay until the binary is signed + notarized (notarize.macos).
+    # install_steps (GoReleaser 2.19+) renders Homebrew's `postflight_steps`;
+    # the older `install` renders `postflight`, which Homebrew warns about.
     hooks:
       post:
-        install: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/movcaster"]
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/movcaster"]
           end

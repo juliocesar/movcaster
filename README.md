@@ -141,7 +141,7 @@ case the TV changed back. `--info` lists what's remembered, and
 
 Once it's playing you get a little control panel:
 
-`space` play/pause · `←/→` seek 10s (hold to speed up) · `↑/↓` volume · `m` mute · `s` subtitles · `a` audio · `n` next episode · `p` previous episode · `q` quit
+`space` play/pause · `←/→` seek 10s (hold to speed up) · `↑/↓` volume · `m` mute · `s` subtitles (then `←/→` to fix their timing) · `a` audio · `n` next episode · `p` previous episode · `q` quit
 
 Holding `←/→` scrubs: the first second moves 10s per repeat, then each step
 grows the longer you hold, up to 2 minutes per repeat. Let go and the next press
@@ -155,18 +155,25 @@ The picker opens on the track that's currently active and scrolls, which matters
 for releases that ship dozens of languages: `↑/↓` move a row, `pgup/pgdn` a
 screenful, `g`/`G` jump to the top and bottom, `enter` applies, `esc` cancels.
 
-Subtitles out of sync? With the picker open, `←` shows them 0.25s earlier and
-`→` 0.25s later. The picker header shows the running total, and a second after
-your last press movcaster re-points the TV at the re-timed subtitles (a brief
-rebuffer, like a track switch). This works on soft subtitles (text tracks and
-sidecar files), not burned-in ones. The delay sticks through seeks and resets
-when you pick another track. `enter` or `esc` just closes the picker and keeps it.
-
 Press `a` for the same picker over the audio tracks (only when the file has more
 than one). English is picked by default when there is an English track. Given
 the raw file, the TV picks a track by itself, so files with several audio tracks
 stream a copy-only remux carrying just the chosen one: no quality loss and barely
 any CPU, but each seek rebuffers for a second or two instead of jumping instantly.
+
+### Fixing out-of-sync subtitles
+
+1. Press `s` to open the subtitle picker.
+2. Press `←` if the subtitles show too late, or `→` if they show too early. Each
+   press moves them 0.25s, and the picker shows the running total.
+3. Stop pressing. A second later the TV rebuffers briefly and picks up where you
+   were, with the new timing.
+4. Press `enter` or `esc` to close the picker. The timing stays.
+
+The timing survives seeking and switching audio. It goes back to zero when you
+pick another subtitle track or start the file again. It works on text subtitles
+(embedded text tracks and `.srt`/`.vtt` files), not on burned-in ones: for those
+the picker doesn't show the `←/→ sync` hint.
 
 ## All the flags
 

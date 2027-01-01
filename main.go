@@ -226,6 +226,7 @@ the automatic advance.
 
 Controls (TUI): space play/pause, left/right seek (hold to speed up), up/down
 volume, m mute, s subtitles, a audio track, n next / p previous episode, q quit.
+Subtitles out of sync: press s, then left (earlier) or right (later), 0.25s each.
 `)
 }
 
