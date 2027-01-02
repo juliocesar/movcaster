@@ -140,14 +140,13 @@ func AudioMap(audioTrack int) string { return fmt.Sprintf("0:a:%d?", audioTrack)
 
 // Args builds ffmpeg args that transcode, remux, or copy into a fragmented MP4
 // on stdout, per the plan and the profile's transcode targets. ss is the
-// absolute input-seek offset for seek-restart; audioTrack is the a:N stream to
+// absolute input-seek offset for seek-restart (copied video starts at the
+// keyframe before it, see StreamStart); audioTrack is the a:N stream to
 // carry (the only audio in the output). A remux-only plan copies both streams,
 // so it costs no encoding.
 func Args(input string, ss time.Duration, p engine.Profile, plan Plan, audioTrack int) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
-	if ss > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", ss.Seconds()))
-	}
+	args = append(args, seekArgs(ss, !plan.Video)...)
 	args = append(args, "-i", input, "-map", "0:v:0", "-map", AudioMap(audioTrack), "-dn", "-map_chapters", "-1")
 
 	if plan.Video {
@@ -163,6 +162,12 @@ func Args(input string, ss time.Duration, p engine.Profile, plan Plan, audioTrac
 		args = append(args, audioArgs(p, plan)...)
 	} else {
 		args = append(args, "-c:a", "copy")
+		if plan.Video && ss > 0 {
+			// Drop the copied packets between the seek's keyframe and ss: the
+			// re-encoded video starts at ss exactly, and keeping them leaves the
+			// same hole as in seekArgs, in the video.
+			args = append(args, "-copypriorss:a", "0")
+		}
 	}
 
 	// delay_moov is required whenever audio is copied: the MP4 muxer cannot write
@@ -171,7 +176,7 @@ func Args(input string, ss time.Duration, p engine.Profile, plan Plan, audioTrac
 	// parsed" and the TV gets an empty stream ("file cannot be recognized").
 	// delay_moov also starts emitting edit lists, which webOS mishandles (video
 	// freezes on resume while audio keeps going), so suppress them — they are
-	// no-ops here anyway: both streams already start at PTS 0, and the output's
+	// no-ops here anyway: both streams already start at PTS 0 (seekArgs), and the output's
 	// start_time/start_pts are identical with and without them.
 	args = append(args,
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov",

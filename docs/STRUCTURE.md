@@ -219,7 +219,7 @@ before (event reporting).
   control actions invalidate the cache. Transcode mode adds `ssOffset` to the
   reported position and substitutes the probed duration. Seek: direct-play →
   `sess.Seek` (engine owns retries; `ErrNotSeekable` falls through), transcode →
-  seek-restart = `SetTranscode(build(pos))` + `resoft` + `sess.Load` +
+  seek-restart = `SetTranscode(build(pos))` + `resoft` (from `startFor(pos)`) + `sess.Load` +
   `sess.Play` (the engine owns the settle/retry). `seekMu` serializes restarts
   and subtitle switches.
 - Audio tracks (audio.go): `CastRequest.AudioTrack` (a:N, -1 = auto).
@@ -246,9 +246,10 @@ before (event reporting).
 - `buildDelivery(srv, media, abs, tmpDir, info, subOpts, audio, force, ss, prof, fb)
   delivery` — baseline direct-play → `subs.Decide(prof)` + `codecPlan(prof, fb)`
   (computed before subtitles: any transcode/remux rebases the stream, so
-  `subOffset = ss` when `Kind != TranscodeNone`) → `applySubtitles` →
+  `subOffset = d.start`, where the stream
+  really starts, when `Kind != TranscodeNone`) → `applySubtitles` →
   codec/remux fallback via `transcode.Args(abs, ss, prof, plan, audio)`. Returns
-  `delivery{label, build, resoft, audioSig, videoSig, refusedAudio,
+  `delivery{label, build, resoft, start, startAt, audioSig, videoSig, refusedAudio,
   refusedVideo}`: the signatures of what the device receives (empty for a
   stream already in its safe form, and for burn-in and mux-soft, which get no
   retries) and the learned refusals that shaped it. Labels: "transcode" /
@@ -366,6 +367,9 @@ Serves `/media*` and `/subs*` (prefix routing — URLs carry ext + `?t=token`).
   remux-only (or empty) plan copies both streams. Audio re-encodes at the
   plan's channel count, 64 kb/s per channel above stereo. Keeps
   `+delay_moov` + `-use_editlist 0` (load-bearing; see gotchas) on every path.
+- `start.go` — `StreamStart(ctx, input, ss, plan)`: where the stream `Args`
+  builds really starts (the keyframe the seek lands on when video is copied, else
+  ss), asked of ffmpeg itself (~0.1s). `seekArgs` is the seek both share.
 
 ### `internal/tui` — bubbletea view (thin)
 - `Controller` — `Play/Pause/Stop/Seek/Position/PlayerState/HasVolume/Volume/
@@ -435,6 +439,13 @@ Engine-neutral:
 - **`softSubFn` takes the `*engine.Media` as a parameter, never a captured one**
   (Start's local media is copied into the Cast; a captured pointer updates a
   dead value).
+- **Copied video starts at the keyframe before `-ss`, re-encoded streams at
+  `-ss` exactly** → mixing them leaves a hole of up to a GOP (10s) in one track,
+  and a TV that plays across it loses sync. So copied video starts both tracks at
+  the keyframe (`-noaccurate_seek`), re-encoded video drops the copied audio
+  before ss (`-copypriorss:a 0`), and soft cues and the reported position use
+  `StreamStart`, never the requested offset. `TestSeekKeepsStreamsInSync` and
+  `TestCopiedVideoIsTimedFromItsKeyframe` guard it.
 - **The `subtitles` filter ignores `-ss`** → `-copyts` + `setpts` dance in
   BurnArgs; the bitmap overlay path honors `-ss` and must be left alone.
 - **A copied audio stream needs `+delay_moov`**, and **`delay_moov` needs

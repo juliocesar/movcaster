@@ -304,16 +304,21 @@ func (c *Cast) Seek(ctx context.Context, pos time.Duration) error {
 		return c.sess.Seek(ctx, pos)
 	}
 
+	c.mu.Lock()
+	cur := c.cur
+	c.mu.Unlock()
+	start := cur.startFor(pos)
+
 	c.srv.SetTranscode(build(pos))
 	c.media.URL = c.srv.MediaURL()
 
-	// The restart rebases the stream to 0, so re-cut the soft subtitle from pos;
-	// otherwise every cue runs pos late (i.e. effectively no subtitles). Serving a
+	// The restart rebases the stream to 0, so re-cut the soft subtitle from
+	// where it starts; otherwise every cue runs that much late (i.e. effectively no subtitles). Serving a
 	// fresh URL is what makes the TV re-fetch instead of reusing the old cues.
 	// Best-effort: a subtitle failure must not cost the user the seek itself.
 	if c.resoft != nil {
 		rctx, rcancel := context.WithTimeout(ctx, 45*time.Second)
-		if err := c.resoft(rctx, pos, &c.media); err != nil {
+		if err := c.resoft(rctx, start, &c.media); err != nil {
 			c.app.emit(Warn, "subtitles after seek: %v", err)
 		}
 		rcancel()
@@ -331,7 +336,7 @@ func (c *Cast) Seek(ctx context.Context, pos time.Duration) error {
 
 	c.invalidateStatus()
 	c.mu.Lock()
-	c.ssOffset = pos
+	c.ssOffset = start
 	c.mu.Unlock()
 	return nil
 }
@@ -562,7 +567,7 @@ func (a *App) Start(ctx context.Context, req CastRequest) (*Cast, *Preparation, 
 		releaseAwake: inhibitSleep(),
 	}
 	if build != nil {
-		c.ssOffset = startOffset // transcode stream starts at this absolute offset
+		c.ssOffset = d.start // where the transcode stream really starts
 	}
 	c.lastPos = startOffset
 	c.notice, c.noticeWarn = refusalNotice(d, prof), false
@@ -612,6 +617,13 @@ type delivery struct {
 	build  func(time.Duration) []string // ffmpeg args for a transcode at an offset; nil = direct play
 	resoft softSubFn                    // re-cut soft subs after a seek-restart; nil when none
 
+	// start is where the built stream starts on the file's timeline, and startAt
+	// answers the same for a later seek-restart (nil = exactly where asked). With
+	// copied video that is the keyframe before the requested offset, and both
+	// soft cues and the reported position are timed from it.
+	start   time.Duration
+	startAt func(time.Duration) time.Duration
+
 	// audioSig / videoSig are the signatures of the streams the device receives
 	// (transcode.DeliveredSigs), the ones a decode failure can be blamed on. ""
 	// when the stream is already in its safest form, or the delivery is one the
@@ -621,6 +633,29 @@ type delivery struct {
 	// refusedAudio / refusedVideo name the learned refusal that changed how
 	// that stream is sent, for the notice ("" when none did).
 	refusedAudio, refusedVideo string
+}
+
+// startFor is where a stream asked to start at ss really starts.
+func (d delivery) startFor(ss time.Duration) time.Duration {
+	if d.startAt == nil {
+		return ss
+	}
+	return d.startAt(ss)
+}
+
+// streamStart returns a delivery.startAt for abs under plan. A failed lookup
+// answers the requested offset: the cast still plays, with its subtitles and
+// position off by the distance to the keyframe.
+func streamStart(abs string, plan transcode.Plan) func(time.Duration) time.Duration {
+	return func(ss time.Duration) time.Duration {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		start, err := transcode.StreamStart(ctx, abs, ss, plan)
+		if err != nil {
+			return ss
+		}
+		return start
+	}
 }
 
 // buildDelivery resets the server+media to a direct-play baseline, then applies
@@ -652,15 +687,19 @@ func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir st
 
 	// The codec/container plan has to be known *before* the subtitles are
 	// prepared: a transcoded (or remuxed) stream is rebased to start at 0, so
-	// soft cue times must be rebased by the same ss to stay in step (direct-play
-	// keeps the file's own absolute timeline, so it stays at 0).
+	// soft cue times must be rebased by where it starts to stay in step
+	// (direct-play keeps the file's own absolute timeline, so it stays at 0).
+	// Burn-in re-encodes everything, so it starts exactly at ss.
 	plan := codecPlan(info, prof, forceTranscode, audio, fb)
+	tplan := plan.plan()
+	d := delivery{start: ss}
 	subOffset := time.Duration(0)
-	if plan.Kind != TranscodeNone {
-		subOffset = ss
+	if plan.Kind != TranscodeNone && dec.Kind != subs.Burn {
+		d.startAt = streamStart(abs, tplan)
+		d.start = d.startAt(ss)
+		subOffset = d.start
 	}
 
-	var d delivery
 	var err error
 	d.label, d.build, d.resoft, err = applySubtitles(srv, media, abs, tmpDir, dec, audio, ss, subOffset, sub.Delay)
 	if err != nil {
@@ -672,7 +711,6 @@ func (a *App) buildDelivery(srv MediaServer, media *engine.Media, abs, tmpDir st
 	// needs no audio-track remux (a container remux still applies).
 	needed := plan.Kind == TranscodeCodec || plan.Remux ||
 		(plan.Kind == TranscodeRemux && dec.Kind != subs.MuxSoft)
-	tplan := plan.plan()
 	if d.build == nil && needed {
 		d.build = func(s time.Duration) []string { return transcode.Args(abs, s, prof, tplan, audio) }
 		if d.label == "" {
@@ -1062,7 +1100,7 @@ func (c *Cast) restartAt(ctx context.Context, pos time.Duration, sub SubtitleOpt
 	c.buildArgs = build
 	c.resoft = d.resoft
 	if build != nil {
-		c.ssOffset = pos
+		c.ssOffset = d.start
 	} else {
 		c.ssOffset = 0
 	}
